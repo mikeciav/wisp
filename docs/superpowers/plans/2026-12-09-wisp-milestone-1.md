@@ -1,0 +1,643 @@
+# Wisp Milestone 1 (Happy Path) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Not test-first:** Mike doesn't want TDD. In each task, write the code, then the listed tests, then run them. Don't invoke the test-driven-development skill. The tests are still required.
+
+**Goal:** A running Wisp service that picks up ready issues from either trigger, runs Claude Code on them in a sandboxed workspace, and either opens a PR, hands the issue back, or pauses at 90% subscription usage and resumes on its own.
+
+**Architecture:** One Spring Boot app (one module, one deployable) with two Temporal workers in the same process: `wisp` (workflows plus GitHub/git/notify/usage activities) and `wisp-agent` (setup, agent run and summary only, capped at 2 concurrent). A Temporal Schedule starts `PollWorkflow` every 2 minutes, and that workflow starts one `IssueWorkflow` per eligible issue. The agent only edits files and runs commands. Every outward action is a Java activity method.
+
+**Tech Stack:** Java 25 (Gradle toolchain), Gradle 9 (Kotlin DSL), Spring Boot 3.5.x, `io.temporal:temporal-spring-boot-starter` plus `temporal-testing`, Jackson, SnakeYAML, JUnit 5, AssertJ, Mockito, OkHttp `mockwebserver3`, the `git` CLI, the `claude` CLI pinned at 2.1.341, ntfy, and Docker Compose.
+
+**Spec:** `docs/superpowers/specs/2026-12-09-wisp-design.md`. Read it first. This plan covers its milestone 1 only. Milestones 2 and 3 (the review loop, containers and secret providers) get their own plans.
+
+## Global Constraints
+
+- Package root: `dev.mikeciav.wisp`. Source root: `src/main/java/dev/mikeciav/wisp/`. Tests: `src/test/java/dev/mikeciav/wisp/`.
+- Java 25 via a Gradle toolchain (the local JDK is 17, so use the foojay resolver plugin to provision 25).
+- All git work goes through the `git` CLI. **No JGit.** Never assume 40-character object IDs. Repos may be SHA-256, and test repos are created with `--object-format=sha256`.
+- The agent never commits, pushes, or calls GitHub. Only Java activities do.
+- No GitHub token ever appears in a process's argv or in the agent's environment. Pass git auth through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` env vars of the git process only.
+- Wisp refuses to start if `ANTHROPIC_API_KEY` is set in its own environment.
+- Labels: `claude:auto`, `claude:working`, `claude:needs-human`, `claude:paused`.
+- Project statuses come from config, with defaults `Ready for Claude`, `In progress`, `In review`, `Needs human`, `Done`.
+- Workflow ID: `issue:<owner>/<repo>#<n>`. Branch: `wisp/issue-<n>`. Schedule ID: `wisp-poll`.
+- Task queues: `wisp` and `wisp-agent`, with `wisp-agent` max concurrent activities = `wisp.agent.max-concurrent` (default 2).
+- Defaults: poll every `2m`, agent run timeout `90m`, heartbeat timeout `5m`, agent attempts `2`, `usage-pause-at` `0.90`, `auto-resume` `true`, `max-handbacks` `3`. Resume margin after `resetsAt`: `2m`.
+- Every comment Wisp posts starts with a marker line `<!-- wisp:<type>[ key=value]* -->`. Types: `handback`, `waiting-on`, `limit-reached`, `infra-failure`, `paused`, `reply`.
+- Secret scanning in M1 covers the known values: every account's GitHub token and Claude token. A leak is a non-retryable `ApplicationFailure` with type `SecretLeak`, and its message names the secret, never the value.
+- Commits must not contain `Co-Authored-By` lines. Work on branch `m1-happy-path`, not `main`.
+- Wisp runs as root inside its container (it needs `setpriv` to switch users). The agent and `setup` run as the unprivileged user `agent`. This replaces the spec's "wisp user" wording.
+
+## Review Focus
+
+1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 14.
+2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 14.
+3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 12.
+4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
+5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 10 and 12.
+
+---
+
+## File Structure
+
+```
+build.gradle.kts, settings.gradle.kts, gradle/wrapper/…, .gitignore
+Dockerfile, compose.yaml, config/application-example.yml, docs/running.md
+src/main/java/dev/mikeciav/wisp/
+  WispApplication.java
+  config/    WispProperties.java, AccountProperties.java, ProjectProperties.java,
+             AccountRegistry.java, StartupGuard.java
+  model/     IssueRef.java, TriggerSignal.java, Candidate.java, WorkStatus.java,
+             IssueComment.java, Blocker.java, IssueContext.java, RepoConfig.java,
+             Workspace.java, AgentRequest.java, AgentStatus.java, AgentOutcome.java,
+             UsageSnapshot.java, Eligibility.java, IssueWorkflowInput.java, IssueResult.java
+  safety/    Marker.java, MarkerType.java, Markers.java, SecretScanner.java, SecretLeak.java
+  github/    GitHubGateway.java, HttpGitHubGateway.java, GraphQl.java,
+             ProjectMeta.java, GitHubActivities.java, GitHubActivitiesImpl.java
+  git/       GitCli.java, GitActivities.java, GitActivitiesImpl.java
+  agent/     StreamEvent.java, StreamJsonParser.java, UsageTracker.java, Sandbox.java,
+             SetprivSandbox.java, NoSandbox.java, ClaudeCliRunner.java, PromptBuilder.java,
+             AgentActivities.java, AgentActivitiesImpl.java,
+             UsageActivities.java, UsageActivitiesImpl.java
+  notify/    NtfyClient.java, NotifyActivities.java, NotifyActivitiesImpl.java
+  workflow/  IssueWorkflow.java, IssueWorkflowImpl.java, PollWorkflow.java,
+             PollWorkflowImpl.java, PollActivities.java, PollActivitiesImpl.java,
+             ActivityStubs.java, SearchAttrs.java
+  temporal/  TemporalWorkers.java, ScheduleBootstrap.java
+src/main/resources/application.yml, prompts/issue.md, prompts/summarize.md
+src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
+```
+
+---
+
+### Task 1: Project skeleton
+
+**Files:**
+- Create: `settings.gradle.kts`, `build.gradle.kts`, the Gradle wrapper, `.gitignore`, `src/main/java/dev/mikeciav/wisp/WispApplication.java`, `src/main/resources/application.yml`
+- Test: `src/test/java/dev/mikeciav/wisp/WispApplicationTest.java`
+
+**Interfaces:**
+- Produces: a buildable project. `./gradlew test` is the command every later task uses.
+
+- [ ] **Step 1:** Create the branch `m1-happy-path`. Generate the wrapper with `gradle wrapper --gradle-version 9.2.1` (or the latest 9.x). In `settings.gradle.kts`, apply `org.gradle.toolchains.foojay-resolver-convention`. In `build.gradle.kts`:
+  - set `java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }`;
+  - add Spring Boot 3.5.x (latest patch) and the latest `io.temporal:temporal-spring-boot-starter`;
+  - add test deps `io.temporal:temporal-testing`, `spring-boot-starter-test` and `com.squareup.okhttp3:mockwebserver3-junit5`.
+
+  Use a version catalog or inline versions, whichever you prefer. Ignore `build/`, `.gradle/` and `*.env`.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Temporal workers are not started in tests until Task 15, so the starter must not auto-start workers: set `spring.temporal.start-workers: false` (or the starter's equivalent) in `application.yml`.
+- [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
+- [ ] **Step 4:** Run `./gradlew test`. Expected: PASS, with the toolchain reporting Java 25.
+- [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Gradle + Spring Boot + Temporal skeleton"`.
+
+---
+
+### Task 2: Config, accounts and startup guard
+
+**Files:**
+- Create: `config/WispProperties.java`, `config/AccountProperties.java`, `config/ProjectProperties.java`, `config/AccountRegistry.java`, `config/StartupGuard.java`, `config/application-example.yml` (repo root)
+- Test: `config/AccountRegistryTest.java`, `config/StartupGuardTest.java`
+
+**Interfaces:**
+- Produces:
+  - `@ConfigurationProperties("wisp") record WispProperties(Duration pollInterval, Map<String, AccountProperties> accounts, Agent agent, Retries retries, Ntfy ntfy, Paths paths)`, with nested records:
+    - `Agent(int maxConcurrent, Duration runTimeout, Duration heartbeatTimeout, double usagePauseAt, boolean autoResume, String sandbox /* "setpriv" | "none" */, String claudeBinary)`
+    - `Retries(int maxHandbacks)`
+    - `Ntfy(String baseUrl)`
+    - `Paths(Path repos, Path work, Path agentHomes)`
+  - `record AccountProperties(Path githubTokenFile, Path claudeTokenFile, String ntfyTopic, List<String> repos, ProjectProperties project /* nullable */)`
+  - `record ProjectProperties(String owner, int number, String statusField, Map<WorkStatus, String> statuses)`. Its defaults are the five names in Global Constraints. `WorkStatus` is defined here in `model/` as `enum WorkStatus { READY, IN_PROGRESS, IN_REVIEW, NEEDS_HUMAN, DONE }`.
+  - `AccountRegistry` (Spring bean):
+    - `String accountFor(String repoFullName)` throws `IllegalArgumentException` if the repo isn't allowlisted
+    - `List<String> accountNames()`
+    - `AccountProperties get(String account)`
+    - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
+    - `Set<String> allSecretValues()`, which returns every account's tokens
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it from an `ApplicationRunner` with `System.getenv()`.
+
+- [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
+- [ ] **Step 2: Write the tests.**
+  - `AccountRegistryTest.mapsRepoToItsAccount`: accounts `mike` → `[mikeciav/wisp]` and `wife` → `[some-org/team-app]`. Assert `accountFor("some-org/team-app")` is `"wife"`.
+  - `AccountRegistryTest.unknownRepoIsRejected`: `accountFor("x/y")` throws.
+  - `AccountRegistryTest.readsTokensFromFilesTrimmed`: a temp file containing `"ghp_abc\n"` gives `"ghp_abc"`.
+  - `StartupGuardTest.refusesAnthropicApiKey`: env `{ANTHROPIC_API_KEY: "x"}` throws with a message containing `ANTHROPIC_API_KEY`.
+  - `StartupGuardTest.refusesRepoInTwoAccounts`: throws with a message naming the repo.
+  - `StartupGuardTest.refusesMissingTokenFile`: throws, naming the account.
+  - `StartupGuardTest.acceptsValidConfig`: doesn't throw.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: account config, registry and startup guard`.
+
+---
+
+### Task 3: Domain model, markers and secret scanner
+
+**Files:**
+- Create: all of `model/*` listed in the File Structure (except `WorkStatus`, which comes from Task 2), plus `safety/Marker.java`, `MarkerType.java`, `Markers.java`, `SecretScanner.java`, `SecretLeak.java`
+- Test: `model/PayloadRoundTripTest.java`, `safety/MarkersTest.java`, `safety/SecretScannerTest.java`
+
+**Interfaces:**
+- Produces (all records unless noted; field order is binding):
+  - `IssueRef(String owner, String repo, int number)` with `String repoFullName()`, `String workflowId()` (returns `"issue:" + owner + "/" + repo + "#" + number`) and `static IssueRef parse(String "owner/repo#n")`
+  - `enum TriggerSignal { PROJECT, LABEL }`
+  - `Candidate(IssueRef issue, String account, Set<TriggerSignal> signals)`
+  - `IssueComment(long id, String authorLogin, String body, Instant createdAt)`
+  - `Blocker(IssueRef issue, boolean open, String stateReason /* "completed" | "not_planned" | null */)`
+  - `IssueContext(IssueRef issue, String title, String body, List<IssueComment> trustedComments, List<Blocker> notPlannedBlockers, String pauseSummary /* nullable */)`
+  - `RepoConfig(String setup /* nullable */, boolean needsMilestone3)`
+  - `Workspace(String path, String branch, String baseBranch, boolean continuedExistingBranch)`
+  - `AgentRequest(String account, String workspacePath, String prompt, double usagePauseAt)`
+  - `enum AgentStatus { DONE, BLOCKED, PAUSED }`
+  - `AgentOutcome(AgentStatus status, String summary, String prTitle, String commitMessage, String handback, String sessionId, Instant resumeAt, String streamLogPath)`
+  - `UsageSnapshot(double fiveHour, Instant fiveHourResetsAt, double sevenDay, Instant sevenDayResetsAt, boolean rejected, Instant observedAt)` with:
+    - `boolean over(double threshold)`, which is true if either window is `>= threshold` or `rejected`
+    - `Instant resumeAt(double threshold)`, the latest `resetsAt` among windows that are over the threshold (both, if `rejected`)
+  - `Eligibility(Kind kind, List<IssueRef> openBlockers, int handbacks)` with `enum Kind { ELIGIBLE, BLOCKED, CAP_REACHED, NOT_OPTED_IN }`
+  - `IssueWorkflowInput(Candidate candidate, int priorHandbacks, boolean autoResume, double usagePauseAt, Duration runTimeout, Duration heartbeatTimeout)`: workflows can't read Spring config, so the poller passes these in
+  - `enum IssueResult { PR_OPENED, HANDED_BACK, UNCLAIMED, PAUSED_WAITING_FOR_HUMAN, HUMAN_TOOK_OVER }`
+  - `enum MarkerType { HANDBACK, WAITING_ON, LIMIT_REACHED, INFRA_FAILURE, PAUSED, REPLY }`, whose wire names are the lower-case forms with `-` (e.g. `waiting-on`)
+  - `Marker(MarkerType type, Map<String,String> attrs)`
+  - `Markers.render(Marker)` returns the single marker line
+  - `Markers.withMarker(Marker, String text)` returns the marker line + `\n` + text
+  - `Markers.parse(String body)` returns `Optional<Marker>`, read from the first line only
+  - `SecretScanner(Map<String,String> namedValues)` with `List<String> leakedNames(String text)`. Values shorter than 8 characters are ignored.
+  - `SecretLeak`, a static factory `ApplicationFailure of(List<String> names)` that is non-retryable, with type `"SecretLeak"`.
+
+- [ ] **Step 1:** Implement. Marker attribute values never contain spaces, so the format is `key=value` separated by single spaces.
+- [ ] **Step 2: Write the tests.**
+  - `PayloadRoundTripTest.recordsSurviveTemporalDataConverter`: for one populated instance of every record above, assert that `DefaultDataConverter.newDefaultInstance()` `toPayload` then `fromPayload` gives an equal object. This catches `Instant` and `Set` serialization problems early.
+  - `MarkersTest.roundTrip`: `parse(withMarker(new Marker(HANDBACK, Map.of("attempt","2")), "text"))` equals that marker.
+  - `MarkersTest.renderFormat`: `render(new Marker(WAITING_ON, Map.of("blocker","o/r#41")))` equals `"<!-- wisp:waiting-on blocker=o/r#41 -->"`.
+  - `MarkersTest.ignoresMarkerNotOnFirstLine`: returns empty.
+  - `SecretScannerTest.findsValueByName`: `{"mike github token": "ghp_0123456789"}` and the text `"x ghp_0123456789 y"` give `["mike github token"]`.
+  - `SecretScannerTest.cleanTextHasNoLeaks`
+  - `SecretScannerTest.shortValuesIgnored`
+  - `UsageSnapshotTest.onlySevenDayOverResumesAtSevenDayReset`: 5h `0.5` and 7d `0.93` with a threshold of `0.9` gives the 7d `resetsAt`.
+  - `UsageSnapshotTest.rejectedIsOverRegardless`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS. If `Instant` fails the round trip, register `JavaTimeModule` on the data converter's `ObjectMapper` in a `DataConverter` bean, and use the same converter in the test.
+- [ ] **Step 4: Commit** with `feat: domain model, comment markers, secret scanner`.
+
+---
+
+### Task 4: `.wisp.yml` parsing
+
+**Files:**
+- Create: `model/RepoConfig.java` (add a static parser)
+- Test: `model/RepoConfigTest.java`
+
+**Interfaces:**
+- Produces: `static RepoConfig RepoConfig.parse(String yaml)`. `needsMilestone3` is true when `secrets` or `compose` is present. `image` alone is ignored in M1 (it only matters with containers). Malformed YAML throws `IllegalArgumentException`.
+
+- [ ] **Step 1:** Implement with SnakeYAML (`new Yaml(new SafeConstructor(new LoaderOptions()))`).
+- [ ] **Step 2: Write the tests.**
+  - `setupOnly`: `"setup: ./gradlew build -x test"` gives `setup = "./gradlew build -x test"` and `needsMilestone3 = false`.
+  - `secretsNeedM3`: the spec's full example gives `needsMilestone3 = true`.
+  - `emptyFileIsValid`: `""` gives `setup = null` and `false`.
+  - `malformedThrows`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: parse .wisp.yml`.
+
+---
+
+### Task 5: GitHub gateway - REST
+
+**Files:**
+- Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
+- Test: `github/HttpGitHubGatewayRestTest.java`
+
+**Interfaces:**
+- Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
+  - `String viewerLogin(String token)`: `GET /user`, returns `login`
+  - `String defaultBranch(String token, String repoFullName)`: `GET /repos/{r}`
+  - `List<IssueRef> openIssuesWithLabel(String token, String repoFullName, String label)`: `GET /repos/{r}/issues?labels=…&state=open&per_page=100`, paginated via the `Link` header, skipping items that have a `pull_request` key
+  - `Issue getIssue(String token, IssueRef)`, where `record Issue(IssueRef ref, String title, String body, boolean open, Set<String> labels)` is nested in `GitHubGateway`
+  - `List<IssueComment> listComments(String token, IssueRef)`: paginated
+  - `long postComment(String token, IssueRef, String body)`: returns the comment id
+  - `List<Blocker> blockedBy(String token, IssueRef)`: `GET /repos/{r}/issues/{n}/dependencies/blocked_by`, mapping `state` and `state_reason`
+  - `boolean hasWriteAccess(String token, String repoFullName, String login)`: `GET /repos/{r}/collaborators/{login}/permission`, true iff `permission` is `admin` or `write` (`maintain` maps to `write` there). A 404 means false.
+  - `Optional<String> fileContent(String token, String repoFullName, String path)`: `GET /repos/{r}/contents/{path}` with `Accept: application/vnd.github.raw+json`. A 404 means empty.
+  - `void addLabel(...)`, `void removeLabel(...)` (a 404 is ignored) and `void ensureLabel(String token, String repoFullName, String name, String color)` (a 422 "already_exists" is ignored)
+  - `int openPullRequest(String token, String repoFullName, String head, String base, String title, String body)`
+  - `String graphql(String token, String query, Map<String,Object> variables)`: returns the raw JSON `data`, and throws on `errors`. Task 6 builds on it.
+- Base URL is a constructor parameter (default `https://api.github.com`). Send headers `Authorization: Bearer <token>`, `X-GitHub-Api-Version: 2022-11-28` and `User-Agent: wisp`. A non-2xx response throws `GitHubException(int status, String body)`.
+
+- [ ] **Step 1:** Implement with `java.net.http.HttpClient` and Jackson.
+- [ ] **Step 2: Write the failing tests** against `MockWebServer`. Assert both the recorded request (method, path, query, the auth header) and the parsed result:
+  - `labelSearchSkipsPullRequestsAndPaginates`: two pages, linked by a `Link: <…page=2>; rel="next"` header. One item has `pull_request`, and the result excludes it.
+  - `blockedByMapsStateReason`: a closed blocker with `not_planned` gives `Blocker(…, false, "not_planned")`.
+  - `writeAccessTrueForAdminAndWrite_falseForReadAnd404`
+  - `fileContent404IsEmpty`
+  - `removeLabel404Ignored` and `ensureLabelAlreadyExistsIgnored`
+  - `openPullRequestReturnsNumber`, asserting the JSON body has `head`, `base`, `title` and `body`
+  - `graphqlErrorsThrow`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: GitHub REST gateway`.
+
+---
+
+### Task 6: GitHub gateway - Projects v2 (GraphQL)
+
+**Files:**
+- Create: `github/GraphQl.java` (the query strings), `github/ProjectMeta.java`
+- Modify: `github/GitHubGateway.java` and `github/HttpGitHubGateway.java` (add the methods)
+- Test: `github/HttpGitHubGatewayProjectTest.java`
+
+**Interfaces:**
+- Produces:
+  - `record ProjectMeta(String projectId, String statusFieldId, Map<String,String> optionIdsByName)`
+  - `ProjectMeta projectMeta(String token, String owner, int number, String statusField)`: `user(login){ projectV2(number){ id field(name){ … on ProjectV2SingleSelectField { id options { id name } } } } }`
+  - `List<IssueRef> projectIssuesWithStatus(String token, String owner, int number, String statusField, String statusName)`: pages through `items(first:100, after:$cursor)`. It reads `fieldValueByName(name:$statusField){ … on ProjectV2ItemFieldSingleSelectValue { name } }` and `content{ … on Issue { number state repository { nameWithOwner } } }`, and keeps only OPEN issues whose status matches. Draft items (no `Issue` content) are skipped.
+  - `Optional<String> projectItemId(String token, IssueRef, String projectId)`: `repository(owner,name){ issue(number){ projectItems(first:50){ nodes { id project { id } } } } }`
+  - `void setProjectStatus(String token, ProjectMeta, String itemId, String statusName)`: runs the `updateProjectV2ItemFieldValue` mutation with `singleSelectOptionId`. An unknown status name throws `IllegalArgumentException` naming it.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the failing tests** (MockWebServer with canned GraphQL responses):
+  - `projectIssuesFilterByStatusSkipDraftsAndPaginate`: two pages (`pageInfo.hasNextPage`). They contain one draft, one closed issue, one issue in "Ready for Claude" and one in "In progress", and the result is exactly the ready one.
+  - `projectMetaMapsOptions`
+  - `setStatusSendsOptionId`: asserts the mutation's variables contain the option ID for "In review".
+  - `setStatusUnknownNameThrows`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: GitHub Projects v2 gateway`.
+
+---
+
+### Task 7: Git CLI and git activities
+
+**Files:**
+- Create: `git/GitCli.java`, `git/GitActivities.java`, `git/GitActivitiesImpl.java`
+- Test: `git/GitActivitiesImplTest.java`
+
+**Interfaces:**
+- Consumes: `AccountRegistry.githubToken`, `SecretScanner`, `WispProperties.paths`, `Workspace`, `IssueRef`
+- Produces:
+  - `GitCli.run(Path dir, Map<String,String> extraEnv, String... args)` returns `record GitResult(int exit, String out, String err)`. Non-zero exits throw `GitException` with the stderr tail (last 2,000 characters). It always sets `GIT_TERMINAL_PROMPT=0` and passes `safe.directory=*` through the `GIT_CONFIG_*` env.
+  - `GitCli.authEnv(String token)` returns the `GIT_CONFIG_COUNT`/`KEY`/`VALUE` entries for `http.https://github.com/.extraheader = AUTHORIZATION: basic base64("x-access-token:" + token)`.
+  - `@ActivityInterface GitActivities`:
+    - `Workspace prepareWorkspace(IssueRef issue, String account)`
+    - `boolean commitAll(String workspacePath, String message)`
+    - `boolean hasCommitsAhead(Workspace ws)`
+    - `void push(Workspace ws, String account)`
+    - `void removeWorkspace(Workspace ws)`
+- Remote URL: `https://github.com/<owner>/<repo>.git`. Tests override the URL format with a constructor param, e.g. `file:///tmp/…/%s.git`.
+- `prepareWorkspace` does five things:
+  - creates `paths.repos/<owner>/<repo>.git` with `git clone --mirror` if it's missing, otherwise `git remote update --prune`;
+  - learns the default branch from `git symbolic-ref HEAD` in the mirror;
+  - if `paths.work/<owner>/<repo>/<n>` exists, runs `git worktree remove --force`, then `git worktree prune`;
+  - if `refs/heads/wisp/issue-<n>` exists in the mirror, adds a worktree on it (`continuedExistingBranch = true`), otherwise runs `git worktree add -b wisp/issue-<n> <path> <default>`;
+  - then `chgrp -R`/`chmod -R g+rwX` the worktree to group `agent` when `wisp.agent.sandbox` is `setpriv` (a no-op with `none`).
+- `commitAll` runs `git add -A`. It returns false if `git diff --cached --quiet` reports nothing to commit, otherwise it commits with `-c user.name=Wisp -c user.email=wisp@localhost` (the GitHub author is still the pusher's account).
+- `push` scans `git diff <base>...HEAD` plus every commit message (`git log <base>..HEAD --format=%B`) with the `SecretScanner`. On a leak it throws `SecretLeak.of(names)`. Otherwise it runs `git push origin wisp/issue-<n>` with `authEnv`. A plain push, never `--force`.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.** Use real git in `@TempDir`. A helper creates a bare "GitHub" repo with `git init --bare --object-format=sha256 -b main`, plus one commit on `main` (pushed from a scratch clone).
+  - `newBranchFromDefault`: gives `continuedExistingBranch = false`, branch `wisp/issue-7`, base `main`, and the worktree has the seeded file.
+  - `continuesExistingRemoteBranch`: push `wisp/issue-7` with an extra file to the remote first. Gives `continuedExistingBranch = true`, and the file is present.
+  - `prepareTwiceGivesCleanWorktree`: prepare, write an untracked file, prepare again. The untracked file is gone. (This is Review Focus 4.)
+  - `commitAllReturnsFalseWhenNothingChanged` and `commitAllCommitsChanges`
+  - `pushSendsBranchToRemote`: `git ls-remote` on the bare repo shows `refs/heads/wisp/issue-7`.
+  - `pushBlocksDiffContainingToken`: write the account's token value into a file, `commitAll`, then `push` throws `ApplicationFailure` with type `SecretLeak`, and the remote has no branch.
+  - `authEnvNeverInArgs`: unit-test `authEnv("tok")`. The values contain base64 of `x-access-token:tok`, and `GitCli` never places them in args. Assert on the args list that `GitCli` builds for push.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: git workspace, commit and guarded push`.
+
+---
+
+### Task 8: Stream-json parsing and usage tracking
+
+**Files:**
+- Create: `agent/StreamEvent.java`, `agent/StreamJsonParser.java`, `agent/UsageTracker.java`, `agent/UsageActivities.java`, `agent/UsageActivitiesImpl.java`
+- Test: `agent/StreamJsonParserTest.java`, `agent/UsageTrackerTest.java`; fixtures `src/test/resources/stream/normal.jsonl`, `over-seven-day.jsonl`, `rejected.jsonl`
+
+**Interfaces:**
+- Produces:
+  - `sealed interface StreamEvent` with the records `Init(String sessionId)`, `RateLimit(UsageSnapshot usage)`, `Result(boolean isError, String text)` and `Other(String type)`
+  - `StreamJsonParser.parse(String line, Instant now)` returns a `StreamEvent`. Unparseable lines become `Other("unparseable")`, never an exception.
+  - `UsageTracker` (Spring singleton, in memory): `void record(String account, UsageSnapshot s)` and `Optional<UsageSnapshot> latest(String account)`
+  - `@ActivityInterface UsageActivities`: `Instant usageGate(String account, double threshold)`. Returns null when it's fine to start. Otherwise returns `resumeAt`: the latest snapshot is over the threshold and its `resumeAt` is still in the future.
+- Mapping from the event (verified on CLI 2.1.341 - see the spec's Usage limits section):
+  - `fiveHour` = `rate_limit_info.unifiedWindows.five_hour.utilization`, and likewise `sevenDay`
+  - `resetsAt` comes from epoch seconds
+  - `rejected` = `rate_limit_info.status == "rejected"`
+  - a missing window counts as `0.0` with a null reset
+  - `Init` comes from `type=system, subtype=init`, reading `session_id`
+
+- [ ] **Step 1:** Implement. `UsageActivitiesImpl` takes a `Clock`.
+- [ ] **Step 2: Write the tests.**
+  - `parsesRateLimitEvent`: the exact line from the spec gives `fiveHour 0.14`, `sevenDay 0.08`, and `fiveHourResetsAt = Instant.ofEpochSecond(1796884200)`.
+  - `parsesInitSessionId`
+  - `garbageLineIsOther`
+  - `gateOpenWithNoData`
+  - `gateClosedUntilResetWhenOver`
+  - `gateOpenAfterResetPassed`, using an injected `Clock`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: parse Claude stream-json and track usage`.
+
+---
+
+### Task 9: Sandboxed Claude runner and agent activities
+
+**Files:**
+- Create: `agent/Sandbox.java`, `agent/SetprivSandbox.java`, `agent/NoSandbox.java`, `agent/ClaudeCliRunner.java`, `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`, `src/main/resources/prompts/summarize.md`
+- Test: `agent/ClaudeCliRunnerTest.java`, `agent/AgentActivitiesImplTest.java`; fake CLIs `src/test/resources/fake-claude/{done,blocked,over-limit,no-result,crash}.sh`
+
+**Interfaces:**
+- Consumes: `StreamJsonParser`, `UsageTracker`, `AccountRegistry.claudeToken`, `AgentRequest`, `AgentOutcome`
+- Produces:
+  - `interface Sandbox { ProcessBuilder wrap(List<String> command, Path workDir, Map<String,String> env); }`
+    - `SetprivSandbox` prefixes `setpriv --reuid=agent --regid=agent --init-groups --` and replaces the environment entirely with `env`.
+    - `NoSandbox` (dev and tests only) runs the command as-is with the environment replaced by `env`.
+  - The agent env is exactly `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<paths.agentHomes>/<account>`, `CLAUDE_CODE_OAUTH_TOKEN` and `WISP_RESULT=<tmp>/result-<uuid>.json`. The result directory is outside the worktree.
+  - `ClaudeCliRunner.run(AgentRequest req, Consumer<StreamEvent> onEvent)` returns `RunResult(int exit, String sessionId, UsageSnapshot lastUsage, boolean pausedForUsage, Path resultFile, Path streamLog)`. It runs `<claudeBinary> -p --output-format stream-json --verbose --dangerously-skip-permissions` in the worktree, writes the prompt to stdin and closes it, and tees every line to `streamLog`.
+    - On a `RateLimit` event, it calls `UsageTracker.record`.
+    - If `usage.over(req.usagePauseAt())` is true, it sends SIGINT (`kill -INT <pid>`; Wisp is root, so it can signal `agent`'s process), waits 20s, then `destroyForcibly`, and sets `pausedForUsage`.
+  - `@ActivityInterface AgentActivities`:
+    - `AgentOutcome runAgent(AgentRequest req)`: heartbeats on every event.
+      - Paused gives `PAUSED`, with `sessionId`, `resumeAt = lastUsage.resumeAt(threshold)` and `streamLogPath`.
+      - Otherwise it parses the result JSON (`status`, `summary`, `prTitle`, `commitMessage`, `handback`) into `DONE` or `BLOCKED`.
+      - A missing or invalid result file, or a non-zero exit without a pause, throws a retryable `ApplicationFailure` of type `AgentRunFailed` with the stderr/stream tail.
+    - `void runSetup(String account, String workspacePath, String command)`: runs `sh -c <command>` through the same sandbox and env, minus `WISP_RESULT`. Non-zero exits throw a non-retryable `SetupFailed` with the output tail (last 4,000 characters).
+    - `String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath)`: runs `claude --resume <sessionId> -p --max-turns 1 --output-format json` with `prompts/summarize.md` on stdin, and returns the result text. On any failure it returns the fallback built from the stream log: the files touched (from `Edit`/`Write` tool_use inputs) plus the last 5 assistant text blocks.
+
+- [ ] **Step 1:** Implement. Choose `SetprivSandbox` or `NoSandbox` from `wisp.agent.sandbox`.
+- [ ] **Step 2: Write the tests.** Each fake script ignores its args, reads stdin, and prints canned JSONL:
+  - `done.sh` prints init, a rate limit at 0.2, then writes `{"status":"done",…}` to `$WISP_RESULT`.
+  - `over-limit.sh` prints init, a rate limit at 0.95, then `sleep 30`.
+  - `no-result.sh` exits 0 without writing.
+  - `crash.sh` exits 1.
+
+  The tests use `NoSandbox`:
+  - `doneProducesDoneOutcome`
+  - `blockedProducesBlockedOutcomeWithHandback`
+  - `overLimitPausesQuicklyWithResumeAt`: completes in under 25s. Status `PAUSED`, `resumeAt` equals the fixture's reset, `sessionId` is set, and `UsageTracker.latest` holds 0.95.
+  - `missingResultFileThrowsAgentRunFailed` and `crashThrowsAgentRunFailed` (Review Focus 3)
+  - `envIsScrubbed`: the fake prints `env` to a file. Assert the keys are exactly `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and `WISP_RESULT`, with no GitHub token value.
+  - `promptGoesToStdinNotArgs`
+  - `setupFailureThrowsWithTail`
+  - `summarizeFallsBackToStreamLog`: the `claude --resume` fake exits 1, and the result lists a touched file from the stream log.
+
+  Run activity tests through `TestActivityEnvironment` so heartbeats work.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: sandboxed Claude runner with usage pause`.
+
+---
+
+### Task 10: Prompt building and GitHub activities
+
+**Files:**
+- Create: `agent/PromptBuilder.java`, `src/main/resources/prompts/issue.md`, `github/GitHubActivities.java`, `github/GitHubActivitiesImpl.java`
+- Test: `agent/PromptBuilderTest.java`, `github/GitHubActivitiesImplTest.java` (uses a fake or mocked `GitHubGateway`)
+
+**Interfaces:**
+- Consumes: `GitHubGateway`, `AccountRegistry`, `SecretScanner`, `Markers`, `RepoConfig.parse`
+- Produces:
+  - `PromptBuilder.build(IssueContext ctx, Workspace ws)` returns a `String`. The prompt includes:
+    - the title and body;
+    - each trusted comment as `**@login** (date):` followed by the body;
+    - for each not-planned blocker, a line `Note: #N was closed as not planned, so its work never landed.`;
+    - when `pauseSummary` is set, a "Where the last run left off" section plus "The branch already contains work in progress";
+    - the fixed rules: don't commit, don't push, don't call GitHub or `gh`, and write the result JSON to `$WISP_RESULT` with the fields `status`, `summary`, `prTitle`, `commitMessage` and `handback`.
+  - `@ActivityInterface GitHubActivities`:
+    - `List<Candidate> findCandidates(String account)`: labelled issues per allowlisted repo, plus Project issues in READY (if the account has a project). The two are merged by `IssueRef`. Signals: `LABEL` if the issue has `claude:auto`. `PROJECT` if the account has a project and `projectItemId` is present for that issue. Issues outside the allowlist are dropped.
+    - `Eligibility checkEligibility(Candidate c)`:
+      - no `.wisp.yml` gives `NOT_OPTED_IN`;
+      - `handbacks` = the number of comments whose author is the account's `viewerLogin` and whose marker is `HANDBACK`;
+      - `handbacks >= maxHandbacks` gives `CAP_REACHED`;
+      - any open blocker gives `BLOCKED` with those refs;
+      - otherwise `ELIGIBLE`.
+    - `void postWaitingOnOnce(IssueRef issue, String account, List<IssueRef> blockers)`: posts a `WAITING_ON` comment for each blocker that doesn't already have a comment with that exact `blocker=` attribute from the viewer.
+    - `void markCapReached(Candidate c)`: posts `LIMIT_REACHED` once (skipped if it already exists), then `setStatus(…, NEEDS_HUMAN)`.
+    - `void setStatus(IssueRef issue, String account, Set<TriggerSignal> signals, WorkStatus status)`:
+      - With `LABEL`, Wisp first removes `claude:auto`, `claude:working` and `claude:needs-human`, then adds the label for the status: READY → `claude:auto`, IN_PROGRESS and IN_REVIEW → `claude:working`, NEEDS_HUMAN → `claude:needs-human`, DONE → none. It calls `ensureLabel` before every add.
+      - With `PROJECT`, it sets the card to the configured status name.
+    - `void setPaused(IssueRef issue, String account, boolean paused)`: adds or removes `claude:paused`, for either signal.
+    - `boolean stillPaused(IssueRef issue, String account, Set<TriggerSignal> signals)`: the issue is open and has `claude:paused`. With `PROJECT`, the card must also still be IN_PROGRESS.
+    - `List<IssueRef> openBlockers(IssueRef issue, String account)`
+    - `RepoConfig readRepoConfig(IssueRef issue, String account)`: returns null if `.wisp.yml` is missing.
+    - `IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary)`: keeps a comment iff `hasWriteAccess(author)`, cached per `(repo, login)` for 24h in memory. The body is always kept. `notPlannedBlockers` = closed blockers with `not_planned`.
+    - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting.
+    - `int openPullRequest(IssueRef issue, String account, Workspace ws, String title, String summary)`: the body is `summary + "\n\nCloses #" + n`. It scans the title and body first.
+- `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
+
+- [ ] **Step 1:** Implement. Cache `ProjectMeta` and `viewerLogin` per account for the process lifetime.
+- [ ] **Step 2: Write the tests.**
+  - `PromptBuilderTest.includesTrustedCommentsAndNotPlannedNote`
+  - `PromptBuilderTest.includesPauseSectionOnlyWhenResuming`
+  - `PromptBuilderTest.statesNoCommitNoPushRule`
+  - `findCandidatesMergesBothTriggersIntoOneCandidate`: an issue that is both labelled and on the board in READY gives exactly one candidate with `{LABEL, PROJECT}` (Review Focus 1).
+  - `findCandidatesDropsNonAllowlistedProjectIssues`
+  - `eligibilityCountsOnlyOwnHandbackMarkers`: a stranger's comment with a fake `handback` marker isn't counted.
+  - `eligibilityCapReachedAtThree`
+  - `eligibilityBlockedListsOpenBlockers`
+  - `eligibilityNotOptedInWithoutWispYml`
+  - `waitingOnPostedOncePerBlocker`: call twice, and `postComment` happens once.
+  - `setStatusLabelOnlyTouchesLabels`, `setStatusProjectOnlyMovesCard` and `setStatusBothDoesBoth`
+  - `loadIssueContextDropsNonCollaboratorComments`
+  - `postCommentWithTokenThrowsSecretLeakAndPostsNothing` (Review Focus 5)
+  - `openPullRequestAppendsClosesLine`
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: GitHub activities and prompt builder`.
+
+---
+
+### Task 11: Notifications
+
+**Files:**
+- Create: `notify/NtfyClient.java`, `notify/NotifyActivities.java`, `notify/NotifyActivitiesImpl.java`
+- Test: `notify/NtfyClientTest.java`
+
+**Interfaces:**
+- Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the failing tests** with MockWebServer: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: ntfy notifications`.
+
+---
+
+### Task 12: IssueWorkflow - claim, run, PR, hand-back
+
+**Files:**
+- Create: `workflow/IssueWorkflow.java`, `workflow/IssueWorkflowImpl.java`, `workflow/ActivityStubs.java`, `workflow/SearchAttrs.java`
+- Test: `workflow/IssueWorkflowTest.java`
+
+**Interfaces:**
+- Consumes: every activity interface from Tasks 7-11, `IssueWorkflowInput`, `IssueResult`
+- Produces:
+  - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
+  - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
+  - `ActivityStubs`: options per interface.
+    - GitHub, notify and usage: startToClose 1m, max 5 attempts, non-retryable `SecretLeak`.
+    - Git: startToClose 10m, max 3 attempts, non-retryable `SecretLeak`.
+    - Agent `runAgent`: queue `wisp-agent`, startToClose = `runTimeout`, heartbeat = `heartbeatTimeout`, max 2 attempts.
+    - `runSetup`: queue `wisp-agent`, startToClose 30m, 1 attempt.
+    - `summarizeProgress`: queue `wisp-agent`, startToClose 5m, 1 attempt.
+
+  Agent timeouts come from `IssueWorkflowInput`.
+- Flow (this task covers everything except pause, which is Task 13):
+  1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
+  2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
+  3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
+  4. Call `usageGate`. If it's non-null, `Workflow.sleep` until then.
+  5. `prepareWorkspace`. Then `runSetup` if `setup` is set. Then `loadIssueContext`, `PromptBuilder.build` (pure, so it's called inside the workflow) and `runAgent`.
+  6. On `DONE`: `commitAll(commitMessage)`. If nothing was committed and `!hasCommitsAhead`, do an agent hand-back with `The agent reported done but made no changes.` Otherwise `push`, `openPullRequest`, `setStatus(IN_REVIEW)`, `notify("PR opened", …)`, `removeWorkspace`, and return `PR_OPENED`.
+  7. On `BLOCKED`: agent hand-back with the result's `handback` text.
+  8. Wrap steps 3-7 in `try/catch (ActivityFailure e)`. Anything else becomes an infra hand-back with `What broke: <phase>` followed by the root cause message (the tail).
+     - When the root cause is `SecretLeak`, the text is `Blocked: outgoing text contained <names>. Nothing was posted or pushed.`
+     - The `SecretLeak` hand-back uses `Markers` directly. Its text must never include the original summary.
+- **Agent hand-back:** `postComment(HANDBACK attempt=priorHandbacks+1, text)`, `setStatus(NEEDS_HUMAN)`, `notify`, `removeWorkspace` (if one exists). Returns `HANDED_BACK`.
+- **Infra hand-back:** the same, but with the marker `INFRA_FAILURE`.
+
+- [ ] **Step 1:** Implement. Keep the hand-back helpers as private methods.
+- [ ] **Step 2: Write the tests.** Use `TestWorkflowEnvironment` with time skipping. Register `SearchAttrs`. Register the activity mocks with `mock(X.class, withSettings().withoutAnnotations())` on both task queues:
+  - `happyPathOpensPrAndMovesToInReview`: verifies the order `setStatus(IN_PROGRESS)` → `prepareWorkspace` → `runAgent` → `commitAll` → `push` → `openPullRequest` → `setStatus(IN_REVIEW)`. Result `PR_OPENED`.
+  - `blockerAtClaimUnclaimsAndPostsWaitingOn`: `setStatus(READY)` and `postWaitingOnOnce`. Result `UNCLAIMED`, and `runAgent` is never called.
+  - `blockedOutcomeHandsBackWithAttemptMarker`: `priorHandbacks = 1` gives a marker with `attempt=2` and `NEEDS_HUMAN`. Nothing is pushed.
+  - `doneWithoutChangesHandsBack`
+  - `agentFailureTwiceGivesInfraHandback`: `runAgent` throws `AgentRunFailed` on both attempts. Expect an `INFRA_FAILURE` marker, `NEEDS_HUMAN`, and it's called exactly 2 times (Review Focus 3).
+  - `setupFailureGivesInfraHandbackWithTail`
+  - `m3ConfigHandsBack`
+  - `secretLeakOnPrHandsBackGenerically`: `openPullRequest` throws `SecretLeak`. The posted text contains the secret name and not the summary (Review Focus 5).
+  - `usageGateSleepsBeforeRun`: the gate returns now + 3h. Assert `runAgent` is called only after the test env time passes 3h.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: IssueWorkflow claim/run/PR/hand-back`.
+
+---
+
+### Task 13: IssueWorkflow - usage pause and auto-resume
+
+**Files:**
+- Modify: `workflow/IssueWorkflowImpl.java`
+- Test: `workflow/IssueWorkflowPauseTest.java`
+
+**Interfaces:**
+- Consumes: `AgentOutcome.PAUSED`, `summarizeProgress`, `setPaused`, `stillPaused`
+- Produces: no new types.
+- On `PAUSED`, phase `pausing`, Wisp does these steps in order:
+  1. `summary = summarizeProgress(…)`
+  2. `commitAll("WIP: paused at usage limit")`
+  3. `push`
+  4. `postComment(PAUSED resets=<resumeAt ISO-8601>, summary + branch link https://github.com/<repo>/tree/wisp/issue-<n> + expected resume time)`
+  5. `setPaused(true)`
+  6. `notify("Paused at usage limit", …)`
+  7. `removeWorkspace`
+
+  If `!autoResume`, it returns `PAUSED_WAITING_FOR_HUMAN`. Otherwise it sets phase `paused`, `Workflow.sleep` until `resumeAt + 2m`, then calls `stillPaused`:
+  - False: return `HUMAN_TOOK_OVER` and touch nothing on GitHub.
+  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 12 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
+
+  A pause never changes `priorHandbacks`.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.**
+  - `pauseCommitsPushesCommentsAndLabels`: verifies the order above, and that the comment's marker type is `PAUSED`.
+  - `autoResumeRunsAgainAfterResetAndOpensPr`: the first `runAgent` gives `PAUSED` with `resumeAt` = now + 4h, and the second gives `DONE`. Result `PR_OPENED`. The second `loadIssueContext` received the summary. The second `runAgent` starts at or after 4h2m of test time.
+  - `humanTookOverEndsWithoutTouchingGitHub`: `stillPaused` gives false. Result `HUMAN_TOOK_OVER`, with no `setStatus`/`postComment` after the sleep.
+  - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
+  - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
+- [ ] **Step 3:** Run `./gradlew test --tests '*IssueWorkflow*'`. Expected: PASS (the Task 12 tests still pass).
+- [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
+
+---
+
+### Task 14: PollWorkflow
+
+**Files:**
+- Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
+- Test: `workflow/PollWorkflowTest.java`, `workflow/PollActivitiesImplTest.java`
+
+**Interfaces:**
+- Consumes: `GitHubActivities.findCandidates/checkEligibility/postWaitingOnOnce/markCapReached`, `IssueWorkflowInput`
+- Produces:
+  - `@WorkflowInterface PollWorkflow` with `@WorkflowMethod void poll()`
+  - `@ActivityInterface PollActivities`:
+    - `PollSettings settings()`, where `record PollSettings(List<String> accounts, boolean autoResume, double usagePauseAt, Duration runTimeout, Duration heartbeatTimeout)`
+    - `void startIssueWorkflow(IssueWorkflowInput input)`: uses the `WorkflowClient` with ID `input.candidate().issue().workflowId()`, task queue `wisp`, and `WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE`. It catches `WorkflowExecutionAlreadyStarted` and returns normally.
+- Flow: for each account, for each candidate, call `checkEligibility`:
+  - `ELIGIBLE`: call `startIssueWorkflow` with `priorHandbacks = handbacks`.
+  - `BLOCKED`: call `postWaitingOnOnce`.
+  - `CAP_REACHED`: call `markCapReached`.
+  - `NOT_OPTED_IN`: skip.
+
+  One candidate's activity failure is logged (`Workflow.getLogger`) and doesn't stop the rest of the poll.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.**
+  - `PollWorkflowTest.routesEachEligibilityKind`: four candidates with the four kinds. Each gets the right single call.
+  - `PollWorkflowTest.oneFailingCandidateDoesNotStopOthers`
+  - `PollActivitiesImplTest.alreadyRunningIsSwallowed`: start the workflow twice in a `TestWorkflowEnvironment` with a stub `IssueWorkflow` that blocks on `Workflow.await`. The second call returns normally, and there's one execution (Review Focus 2).
+  - `PollActivitiesImplTest.closedRunCanBeStartedAgain`: after the first completes, a second start creates a new run under the same ID.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: PollWorkflow and workflow starter`.
+
+---
+
+### Task 15: Temporal wiring - workers and schedule
+
+**Files:**
+- Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
+- Modify: `src/main/resources/application.yml`
+- Test: `temporal/TemporalWorkersTest.java`, `temporal/ScheduleBootstrapTest.java`
+
+**Interfaces:**
+- Consumes: every workflow and activity implementation
+- Produces:
+  - `TemporalWorkers` (`@Configuration`). It uses the starter only for the `WorkflowClient`/connection (`spring.temporal.connection.target`, default `temporal:7233`), and builds its own `WorkerFactory` with two workers:
+    - `wisp`: `PollWorkflowImpl`, `IssueWorkflowImpl`, `GitHubActivitiesImpl`, `GitActivitiesImpl`, `NotifyActivitiesImpl`, `UsageActivitiesImpl` and `PollActivitiesImpl`.
+    - `wisp-agent`: `AgentActivitiesImpl` with `WorkerOptions.setMaxConcurrentActivityExecutionSize(agent.maxConcurrent)`.
+
+    Expose `static WorkerOptions agentWorkerOptions(int max)` for the test. The factory starts on `ApplicationReadyEvent`, unless `wisp.workers.enabled=false` (as in tests).
+  - `ScheduleBootstrap` (`ApplicationRunner`): creates the schedule `wisp-poll`, or updates it if it exists. It starts `PollWorkflow` on `wisp` every `pollInterval`, with `ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_SKIP` and workflow ID prefix `poll`.
+
+- [ ] **Step 1:** Implement. Set `wisp.workers.enabled: false` in the test profile so `WispApplicationTest` still passes.
+- [ ] **Step 2: Write the tests.**
+  - `TemporalWorkersTest.agentQueueCappedAtConfiguredMax`: `agentWorkerOptions(2).getMaxConcurrentActivityExecutionSize() == 2`.
+  - `ScheduleBootstrapTest.createsThenUpdatesSchedule`: a mocked `ScheduleClient`. On the first run `getHandle().describe()` throws `ScheduleNotFoundException`, so `createSchedule` is called with the skip policy and a 2m interval. On the second run it exists, so `update` is called.
+- [ ] **Step 3:** Run `./gradlew test`. Expected: the whole suite PASSES.
+- [ ] **Step 4: Commit** with `feat: two-queue workers and poll schedule`.
+
+---
+
+### Task 16: Image, Compose and end-to-end check
+
+**Files:**
+- Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
+
+**Interfaces:**
+- Consumes: the built jar (`./gradlew bootJar`)
+- Produces: `docker compose up -d` on the NUC runs `temporal`, `wisp` and `ntfy`.
+
+- [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Gradle/JDK 25 build stage, then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
+  - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
+  - Create the user and group `agent` with no login shell. Wisp runs as root.
+  - Set `ENV wisp.agent.sandbox=setpriv`.
+- [ ] **Step 2: Write `temporal/Dockerfile` and `compose.yaml`.**
+  - **`temporal`:** installs the Temporal CLI and runs `temporal server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Volume `/srv/wisp/temporal:/data`. UI port `8233`.
+  - **`wisp`:** depends on `temporal`. Mounts:
+    - `/srv/wisp/repos`, `/srv/wisp/work` and `/srv/wisp/agent-homes`
+    - `/srv/wisp/credentials:/run/secrets:ro`
+    - `./config/application.yml:/app/config/application.yml:ro`
+
+    No `ANTHROPIC_API_KEY` anywhere.
+  - **`ntfy`:** `binwiederhier/ntfy serve`, with a volume for its cache and port `8090:80`.
+- [ ] **Step 3: Write `docs/running.md`** in Mike's voice (use the write-like-mike skill). It covers six things:
+  - creating the token files (classic PAT for Mike, fine-grained for her org if allowed, no `workflow` scope; `claude setup-token` per person);
+  - `chmod 600` on the credentials;
+  - the `/srv/wisp` dirs (`agent-homes/<account>` owned by `agent`);
+  - `docker compose up -d`;
+  - subscribing to ntfy topics;
+  - how to re-trigger after a pause or hand-back.
+- [ ] **Step 4: Verify locally.** Run `docker build -t wisp .`. Expected: the build succeeds. Then run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`.
+- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run with Mike, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
+  - (a) Move a small issue ("add a line to README") to Ready for Claude. Within about 4 minutes the card goes to In progress, then a PR appears and the card goes to In review, with an ntfy push.
+  - (b) An impossible issue gives a hand-back comment with `wisp:handback attempt=1`, Needs human, and a push.
+  - (c) An issue blocked by an open issue gets exactly one "Waiting on" comment across 3 polls.
+  - (d) Set `usage-pause-at: 0.05`. The run pauses, the WIP branch is pushed, the paused comment appears, and the workflow shows as sleeping in the Temporal UI with `WispPhase=paused`.
+  - (e) Run with `--follow` logging of every `rate_limit_event` and note how often it fires. That answers the spec's open question - record the result in the spec.
+- [ ] **Step 6: Commit** with `feat: container image, compose stack and runbook`.
+
+---
+
+## Notes for the executor
+
+- M1 ends the workflow at `PR_OPENED`. Merge and close handling, the review loop, and deleting the remote branch are milestone 2. Until then, GitHub's built-in Project workflow ("Item closed → Done") moves merged issues.
+- After a hand-back that follows a pause, the remote `wisp/issue-<n>` branch from the pause is kept, and the hand-back comment links it. Deleting it would throw away work a human may want.
