@@ -1,0 +1,265 @@
+package dev.mikeciav.wisp.github;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.mikeciav.wisp.model.Blocker;
+import dev.mikeciav.wisp.model.IssueComment;
+import dev.mikeciav.wisp.model.IssueRef;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+@Component
+public class HttpGitHubGateway implements GitHubGateway {
+
+    public static final String DEFAULT_BASE_URL = "https://api.github.com";
+
+    private static final Pattern NEXT_LINK = Pattern.compile("<([^>]*)>\\s*;\\s*rel=\"next\"");
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    private final String baseUrl;
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    public HttpGitHubGateway() {
+        this(DEFAULT_BASE_URL);
+    }
+
+    public HttpGitHubGateway(String baseUrl) {
+        this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+    }
+
+    @Override
+    public String viewerLogin(String token) {
+        return json(send(token, "GET", "/user", null, null)).path("login").asText();
+    }
+
+    @Override
+    public String defaultBranch(String token, String repoFullName) {
+        return json(send(token, "GET", "/repos/" + repoFullName, null, null)).path("default_branch").asText();
+    }
+
+    @Override
+    public List<IssueRef> openIssuesWithLabel(String token, String repoFullName, String label) {
+        String first = baseUrl + "/repos/" + repoFullName + "/issues?labels=" + enc(label)
+                + "&state=open&per_page=100";
+        List<IssueRef> result = new ArrayList<>();
+        for (JsonNode item : paginate(token, first)) {
+            if (item.has("pull_request")) {
+                continue;
+            }
+            result.add(ref(repoFullName, item.path("number").asInt()));
+        }
+        return result;
+    }
+
+    @Override
+    public Issue getIssue(String token, IssueRef issue) {
+        JsonNode n = json(send(token, "GET", issuePath(issue), null, null));
+        Set<String> labels = new LinkedHashSet<>();
+        for (JsonNode l : n.path("labels")) {
+            labels.add(l.isTextual() ? l.asText() : l.path("name").asText());
+        }
+        return new Issue(issue, n.path("title").asText(""), n.path("body").isNull() ? "" : n.path("body").asText(""),
+                "open".equals(n.path("state").asText()), labels);
+    }
+
+    @Override
+    public List<IssueComment> listComments(String token, IssueRef issue) {
+        List<IssueComment> result = new ArrayList<>();
+        for (JsonNode c : paginate(token, baseUrl + issuePath(issue) + "/comments?per_page=100")) {
+            result.add(new IssueComment(c.path("id").asLong(), c.path("user").path("login").asText(),
+                    c.path("body").asText(""), Instant.parse(c.path("created_at").asText())));
+        }
+        return result;
+    }
+
+    @Override
+    public long postComment(String token, IssueRef issue, String body) {
+        return json(send(token, "POST", issuePath(issue) + "/comments", Map.of("body", body), null))
+                .path("id").asLong();
+    }
+
+    @Override
+    public List<Blocker> blockedBy(String token, IssueRef issue) {
+        List<Blocker> result = new ArrayList<>();
+        for (JsonNode b : paginate(token, baseUrl + issuePath(issue) + "/dependencies/blocked_by?per_page=100")) {
+            String repoUrl = b.path("repository_url").asText("");
+            String repo = issue.repoFullName();
+            String[] parts = repoUrl.split("/");
+            if (parts.length >= 2 && !repoUrl.isEmpty()) {
+                repo = parts[parts.length - 2] + "/" + parts[parts.length - 1];
+            }
+            JsonNode reason = b.path("state_reason");
+            result.add(new Blocker(ref(repo, b.path("number").asInt()),
+                    "open".equals(b.path("state").asText()),
+                    reason.isNull() || reason.isMissingNode() ? null : reason.asText()));
+        }
+        return result;
+    }
+
+    @Override
+    public boolean hasWriteAccess(String token, String repoFullName, String login) {
+        HttpResponse<String> r = raw(token, "GET",
+                "/repos/" + repoFullName + "/collaborators/" + enc(login) + "/permission", null, null);
+        if (r.statusCode() == 404) {
+            return false;
+        }
+        String permission = json(check(r)).path("permission").asText();
+        return permission.equals("admin") || permission.equals("write");
+    }
+
+    @Override
+    public Optional<String> fileContent(String token, String repoFullName, String path) {
+        StringBuilder p = new StringBuilder("/repos/" + repoFullName + "/contents");
+        for (String seg : path.split("/")) {
+            p.append('/').append(enc(seg).replace("+", "%20"));
+        }
+        HttpResponse<String> r = raw(token, "GET", p.toString(), null, "application/vnd.github.raw+json");
+        if (r.statusCode() == 404) {
+            return Optional.empty();
+        }
+        return Optional.of(check(r));
+    }
+
+    @Override
+    public void addLabel(String token, IssueRef issue, String label) {
+        send(token, "POST", issuePath(issue) + "/labels", Map.of("labels", List.of(label)), null);
+    }
+
+    @Override
+    public void removeLabel(String token, IssueRef issue, String label) {
+        HttpResponse<String> r = raw(token, "DELETE",
+                issuePath(issue) + "/labels/" + enc(label).replace("+", "%20"), null, null);
+        if (r.statusCode() != 404) {
+            check(r);
+        }
+    }
+
+    @Override
+    public void ensureLabel(String token, String repoFullName, String name, String color) {
+        HttpResponse<String> r = raw(token, "POST", "/repos/" + repoFullName + "/labels",
+                Map.of("name", name, "color", color), null);
+        if (r.statusCode() == 422 && r.body().contains("already_exists")) {
+            return;
+        }
+        check(r);
+    }
+
+    @Override
+    public int openPullRequest(String token, String repoFullName, String head, String base, String title,
+                               String body) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("title", title);
+        payload.put("head", head);
+        payload.put("base", base);
+        payload.put("body", body);
+        return json(send(token, "POST", "/repos/" + repoFullName + "/pulls", payload, null)).path("number").asInt();
+    }
+
+    @Override
+    public String graphql(String token, String query, Map<String, Object> variables) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("query", query);
+        payload.put("variables", variables == null ? Map.of() : variables);
+        JsonNode root = json(send(token, "POST", "/graphql", payload, null));
+        JsonNode errors = root.path("errors");
+        if (errors.isArray() && !errors.isEmpty()) {
+            throw new GitHubException(200, errors.toString());
+        }
+        return root.path("data").toString();
+    }
+
+    // ---- plumbing ----
+
+    private static IssueRef ref(String repoFullName, int number) {
+        int slash = repoFullName.indexOf('/');
+        return new IssueRef(repoFullName.substring(0, slash), repoFullName.substring(slash + 1), number);
+    }
+
+    private static String issuePath(IssueRef i) {
+        return "/repos/" + i.repoFullName() + "/issues/" + i.number();
+    }
+
+    private static String enc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+
+    private static JsonNode json(String body) {
+        try {
+            return JSON.readTree(body);
+        } catch (IOException e) {
+            throw new IllegalStateException("Unparseable GitHub response", e);
+        }
+    }
+
+    private List<JsonNode> paginate(String token, String firstUrl) {
+        List<JsonNode> items = new ArrayList<>();
+        String url = firstUrl;
+        while (url != null) {
+            HttpResponse<String> r = exchange(token, "GET", URI.create(url), null, null);
+            for (JsonNode n : json(check(r))) {
+                items.add(n);
+            }
+            url = r.headers().firstValue("Link").map(HttpGitHubGateway::nextLink).orElse(null);
+        }
+        return items;
+    }
+
+    private static String nextLink(String header) {
+        Matcher m = NEXT_LINK.matcher(header);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private String send(String token, String method, String path, Object body, String accept) {
+        return check(raw(token, method, path, body, accept));
+    }
+
+    private HttpResponse<String> raw(String token, String method, String path, Object body, String accept) {
+        return exchange(token, method, URI.create(baseUrl + path), body, accept);
+    }
+
+    private HttpResponse<String> exchange(String token, String method, URI uri, Object body, String accept) {
+        try {
+            HttpRequest.Builder b = HttpRequest.newBuilder(uri)
+                    .header("Authorization", "Bearer " + token)
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "wisp")
+                    .header("Accept", accept == null ? "application/vnd.github+json" : accept);
+            if (body != null) {
+                b.header("Content-Type", "application/json");
+                b.method(method, HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
+            } else {
+                b.method(method, HttpRequest.BodyPublishers.noBody());
+            }
+            return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        } catch (IOException e) {
+            throw new IllegalStateException("GitHub request failed: " + method + " " + uri.getPath(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted: " + method + " " + uri.getPath(), e);
+        }
+    }
+
+    private static String check(HttpResponse<String> r) {
+        if (r.statusCode() / 100 != 2) {
+            throw new GitHubException(r.statusCode(), r.body());
+        }
+        return r.body();
+    }
+}
