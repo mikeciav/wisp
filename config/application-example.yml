@@ -1,0 +1,41 @@
+wisp:
+  poll-interval: 2m
+  accounts:                                  # one set of credentials per person
+    mike:
+      github-token-file: /run/secrets/mike_github_pat    # files, not env vars
+      claude-token-file: /run/secrets/mike_claude_token  # from `claude setup-token`
+      ntfy-topic: wisp-mike
+      repos:                                 # allowlist - nothing outside it is touched
+        - mikeciav/wisp
+      project:                               # optional - only Mike has a Project trigger
+        owner: mikeciav                      # user-owned Project
+        number: 1                            # the Project's number
+        status-field: Status
+        statuses:
+          ready: "Ready for Claude"
+          in-progress: "In progress"
+          in-review: "In review"
+          needs-human: "Needs human"
+          done: "Done"
+    wife:
+      github-token-file: /run/secrets/wife_github_pat
+      claude-token-file: /run/secrets/wife_claude_token
+      ntfy-topic: wisp-wife
+      repos:
+        - some-org/team-app
+  agent:
+    max-concurrent: 2                        # across both accounts
+    run-timeout: 90m
+    heartbeat-timeout: 5m
+    usage-pause-at: 0.90                     # pause at 90% of either usage window
+    auto-resume: true                        # false = wait for a human re-trigger
+    sandbox: setpriv                         # setpriv | none
+    claude-binary: claude
+  retries:
+    max-handbacks: 3
+  ntfy:
+    base-url: http://ntfy
+  paths:
+    repos: /srv/wisp/repos
+    work: /srv/wisp/work
+    agent-homes: /srv/wisp/agent-homes
