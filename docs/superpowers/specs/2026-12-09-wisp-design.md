@@ -169,7 +169,7 @@ A Temporal **Schedule** starts a short `PollWorkflow` every 2 minutes, with the 
 
 Each poll does five things:
 
-1. **Finds Project candidates.** A GraphQL query lists items on Mike's Project whose Status is "Ready for Claude". Draft items and issues outside the allowlist are ignored.
+1. **Finds Project candidates.** The REST Projects API (`GET /users/{owner}/projectsV2/{number}/items?fields=<status field>`) lists items on Mike's Project whose Status is "Ready for Claude". Draft items and issues outside the allowlist are ignored.
 2. **Finds label candidates.** A search for `is:issue is:open label:"claude:auto"` runs, scoped with a `repo:` qualifier per allowlisted repo.
 3. **Checks blockers.** For each candidate, it reads the native issue dependencies (`blocked_by`). If any blocker is still open, the issue is skipped this round. The first time that happens, the poll posts one "Waiting on #N" comment. It recognizes its own earlier comment by a hidden marker (see the State on GitHub section), so the comment is never repeated.
 4. **Checks the retry cap.** See the When the agent can't finish section.
@@ -466,7 +466,7 @@ These are known unknowns. None of them blocks starting milestone 1:
 The builder decides these:
 
 - The Gradle vs Maven build, and the exact project layout inside the one module.
-- The GitHub client library (e.g. `hub4j/github-api` plus raw GraphQL for Projects v2 and dependencies, or plain `HttpClient`).
+- How the REST client is structured internally. The API choice itself is decided: **GitHub REST only, no GraphQL** (Mike's call, 2026-12-12), using the JDK's `HttpClient`. Projects v2 uses the `/users/{owner}/projectsV2/...` REST endpoints.
 - Exact retry and backoff policies for GitHub activities.
 - How the prompt templates are worded and stored.
 - The Compose file details, and how the `temporal` CLI is installed in its container.
