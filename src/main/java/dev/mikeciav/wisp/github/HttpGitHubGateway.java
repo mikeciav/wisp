@@ -14,6 +14,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -34,7 +35,10 @@ public class HttpGitHubGateway implements GitHubGateway {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final String baseUrl;
-    private final HttpClient http = HttpClient.newHttpClient();
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
 
     public HttpGitHubGateway() {
         this(DEFAULT_BASE_URL);
@@ -300,8 +304,28 @@ public class HttpGitHubGateway implements GitHubGateway {
                 items.add(n);
             }
             url = r.headers().firstValue("Link").map(HttpGitHubGateway::nextLink).orElse(null);
+            if (url != null && !sameHost(url)) {
+                throw new IllegalStateException("refusing to follow pagination link to another host");
+            }
         }
         return items;
+    }
+
+    private boolean sameHost(String url) {
+        URI base = URI.create(baseUrl);
+        URI next;
+        try {
+            next = URI.create(url);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        return base.getScheme().equalsIgnoreCase(next.getScheme() == null ? "" : next.getScheme())
+                && base.getHost().equalsIgnoreCase(next.getHost() == null ? "" : next.getHost())
+                && effectivePort(base) == effectivePort(next);
+    }
+
+    private static int effectivePort(URI u) {
+        return u.getPort() != -1 ? u.getPort() : "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
     }
 
     private static String nextLink(String header) {
@@ -320,6 +344,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     private HttpResponse<String> exchange(String token, String method, URI uri, Object body, String accept) {
         try {
             HttpRequest.Builder b = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(30))
                     .header("Authorization", "Bearer " + token)
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .header("User-Agent", "wisp")

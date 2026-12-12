@@ -192,4 +192,21 @@ class HttpGitHubGatewayRestTest {
         assertThat(body.path("title").asText()).isEqualTo("Title");
         assertThat(body.path("body").asText()).isEqualTo("Body");
     }
+
+    @Test
+    void paginationRefusesLinkToAnotherHost() {
+        stub.queue("GET", "/repos/o/r/issues", 200, "[]",
+                Map.of("Link", "<http://evil.example/steal?page=2>; rel=\"next\""));
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "o/r", "x"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("refusing to follow pagination link to another host");
+        assertThat(stub.requests()).hasSize(1);
+    }
+
+    @Test
+    void fileContentFollowsRedirect() {
+        stub.queue("GET", "/repos/o/r/contents/a.txt", 302, "", Map.of("Location", stub.baseUrl() + "/blob/a"));
+        stub.queue("GET", "/blob/a", 200, "hello");
+        assertThat(gh.fileContent(T, "o/r", "a.txt")).contains("hello");
+    }
 }
