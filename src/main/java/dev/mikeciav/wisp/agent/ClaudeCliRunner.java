@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -143,7 +144,13 @@ public class ClaudeCliRunner {
         Path streamLog = runDir.resolve("stream.jsonl");
         boolean returned = false;
         try {
-            Files.createDirectories(runDir);
+            Path runsDir = runDir.getParent();
+            if (!Files.isDirectory(runsDir)) {
+                Files.createDirectories(runsDir);
+                // Like each run dir: traversable, not listable, by the agent.
+                Files.setPosixFilePermissions(runsDir, PosixFilePermissions.fromString("rwx--x--x"));
+            }
+            Files.createDirectory(runDir);
             // Traversable but not listable by the agent; the stream log is Wisp's alone.
             Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwx--x--x"));
             Files.createFile(streamLog, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
@@ -250,7 +257,7 @@ public class ClaudeCliRunner {
 
     /** SIGINT lets the CLI save its session; if it is still alive after the grace period it is killed. */
     private void interrupt(Process p) {
-        signal(p, "INT", true);
+        signal(p, "INT", Warn.ALWAYS);
         THREADS.submit(() -> {
             if (!p.waitFor(sigintGrace.toMillis(), TimeUnit.MILLISECONDS)) {
                 kill(p);
@@ -262,47 +269,56 @@ public class ClaudeCliRunner {
     /** SIGKILLs the CLI and everything in its process group (or its live descendants, without setsid). */
     private void kill(Process p) {
         if (sandbox.ownProcessGroup()) {
-            signal(p, "KILL", p.isAlive());
+            signal(p, "KILL", p.isAlive() ? Warn.ALWAYS : Warn.NEVER);
         }
         p.descendants().forEach(ProcessHandle::destroyForcibly);
         p.destroyForcibly();
     }
 
     /**
-     * After the CLI has exited, kills whatever is left of its process group. "No such process" is the normal
-     * case, so a failure isn't logged.
+     * After the CLI has exited, kills whatever is left of its process group. An already-empty group ("no such
+     * process") is the normal case and isn't logged; any other failure is.
      */
     private void sweep(Process p) {
         if (sandbox.ownProcessGroup()) {
-            signal(p, "KILL", false);
+            signal(p, "KILL", Warn.UNLESS_NO_SUCH_PROCESS);
         } else {
             p.descendants().forEach(ProcessHandle::destroyForcibly);
         }
     }
 
+    enum Warn { ALWAYS, UNLESS_NO_SUCH_PROCESS, NEVER }
+
     /** Sends a signal with the kill binary, to the process group when there is one. Logs failures, no secrets. */
-    private void signal(Process p, String sig, boolean warnOnFailure) {
+    private void signal(Process p, String sig, Warn warn) {
         String target = sandbox.ownProcessGroup() ? "-" + p.pid() : String.valueOf(p.pid());
         try {
-            Process kill = new ProcessBuilder("kill", "-" + sig, "--", target)
-                    .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .start();
+            Process kill = new ProcessBuilder("kill", "-" + sig, "--", target).redirectErrorStream(true).start();
+            // kill prints at most a line about the pid; read it so a failure can be told apart from ESRCH.
+            String output = new String(kill.getInputStream().readNBytes(1_000), StandardCharsets.UTF_8).strip();
             if (!kill.waitFor(5, TimeUnit.SECONDS)) {
                 kill.destroyForcibly();
-                if (warnOnFailure) {
+                if (warn != Warn.NEVER) {
                     log.warn("kill -{} {} timed out", sig, target);
                 }
-            } else if (kill.exitValue() != 0 && warnOnFailure) {
-                log.warn("kill -{} {} failed with exit {}", sig, target, kill.exitValue());
+            } else if (kill.exitValue() != 0 && shouldWarn(warn, output)) {
+                log.warn("kill -{} {} failed with exit {}: {}", sig, target, kill.exitValue(), output);
             }
         } catch (IOException e) {
-            if (warnOnFailure) {
+            if (warn != Warn.NEVER) {
                 log.warn("kill -{} {} could not run: {}", sig, target, e.getMessage());
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    static boolean shouldWarn(Warn warn, String killOutput) {
+        return switch (warn) {
+            case ALWAYS -> true;
+            case NEVER -> false;
+            case UNLESS_NO_SUCH_PROCESS -> !killOutput.toLowerCase(Locale.ROOT).contains("no such process");
+        };
     }
 
     private static void awaitExit(Process p) {

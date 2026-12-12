@@ -1,6 +1,7 @@
 package dev.mikeciav.wisp.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.mikeciav.wisp.model.AgentRequest;
 import java.io.IOException;
@@ -87,6 +88,8 @@ class ClaudeCliRunnerTest {
         ClaudeCliRunner.RunResult r = s.runner().run(new AgentRequest("mike", s.worktree.toString(), PROMPT, 0.9), ev -> {});
 
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(r.streamLog().getParent()))).isEqualTo("rwx--x--x");
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(r.streamLog().getParent().getParent())))
+                .isEqualTo("rwx--x--x");
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(r.streamLog()))).isEqualTo("rw-------");
     }
 
@@ -132,5 +135,32 @@ class ClaudeCliRunnerTest {
         p.waitFor();
 
         assertThat(out).containsExactly(String.valueOf(p.pid()), String.valueOf(p.pid()));
+    }
+
+    @Test
+    void setprivRefusesToStartWithoutSetsidOrKill() {
+        Map<String, String> all = Map.of("setsid", "/usr/bin/setsid", "kill", "/usr/bin/kill");
+
+        assertThat(Sandbox.forMode("setpriv", all::get)).isInstanceOf(SetprivSandbox.class)
+                .satisfies(sb -> assertThat(sb.ownProcessGroup()).isTrue());
+        assertThatThrownBy(() -> Sandbox.forMode("setpriv", Map.of("kill", "/usr/bin/kill")::get))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("needs setsid on the PATH");
+        assertThatThrownBy(() -> Sandbox.forMode("setpriv", Map.<String, String>of()::get))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("needs setsid and kill");
+    }
+
+    @Test
+    void noSandboxFallsBackWithoutSetsid() {
+        assertThat(Sandbox.forMode("none", Map.<String, String>of()::get).ownProcessGroup()).isFalse();
+        assertThat(Sandbox.forMode("none", Map.of("setsid", "/usr/bin/setsid")::get).ownProcessGroup()).isTrue();
+    }
+
+    @Test
+    void sweepWarnsOnKillFailuresExceptAnEmptyGroup() {
+        var warn = ClaudeCliRunner.Warn.UNLESS_NO_SUCH_PROCESS;
+        assertThat(ClaudeCliRunner.shouldWarn(warn, "/usr/bin/kill: (-4242): No such process")).isFalse();
+        assertThat(ClaudeCliRunner.shouldWarn(warn, "kill: -4242: No such process")).isFalse();
+        assertThat(ClaudeCliRunner.shouldWarn(warn, "kill: (-4242): Operation not permitted")).isTrue();
+        assertThat(ClaudeCliRunner.shouldWarn(warn, "")).isTrue();
     }
 }

@@ -16,11 +16,10 @@ public final class SetprivSandbox implements Sandbox {
 
     private final String setsid;
 
-    public SetprivSandbox() {
-        this(Sandbox.findSetsid());
-    }
-
-    /** {@code setsid} is the setsid binary's path, or null to run without a session of its own. */
+    /**
+     * {@code setsid} is the setsid binary's path, or null to run without a session of its own. Production code
+     * builds this through {@link Sandbox#forMode}, which insists on setsid.
+     */
     SetprivSandbox(String setsid) {
         this.setsid = setsid;
     }
