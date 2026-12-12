@@ -1,6 +1,7 @@
 package dev.mikeciav.wisp.ops;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.mikeciav.wisp.config.AccountProperties;
 import dev.mikeciav.wisp.config.AccountRegistry;
@@ -140,6 +141,95 @@ class SelfCheckTest {
         }).run();
 
         assertThat(output).contains("self-check temporal FAILED error=IllegalStateException: connection refused");
+    }
+
+    @Test
+    void blankLoginIsAFailure(CapturedOutput output) throws Exception {
+        check(registry(false), new Behaviour() {
+            public String viewerLogin(String token) {
+                return "";
+            }
+
+            public ProjectMeta projectMeta(String t, String o, int n, String f) {
+                return null;
+            }
+        }, OK_PING).run();
+
+        assertThat(output).contains("self-check github FAILED account=mike error=blank login")
+                .doesNotContain("self-check github ok");
+    }
+
+    @Test
+    void projectFailureRedactsToken(CapturedOutput output) throws Exception {
+        check(registry(true), new Behaviour() {
+            public String viewerLogin(String token) {
+                return "octo";
+            }
+
+            public ProjectMeta projectMeta(String token, String o, int n, String f) {
+                throw new GitHubException(403, "forbidden for " + token);
+            }
+        }, OK_PING).run();
+
+        assertThat(output).contains("self-check project FAILED account=mike error=GitHubException")
+                .contains("[redacted]")
+                .doesNotContain(TOKEN);
+    }
+
+    @Test
+    void unreadableTokenFileIsLoggedNotThrown(CapturedOutput output) throws Exception {
+        Path missing = dir.resolve("does-not-exist");
+        Map<String, AccountProperties> accounts = new LinkedHashMap<>();
+        accounts.put("mike", new AccountProperties(missing, missing, "t", List.of("mikeciav/wisp"), null));
+        AccountRegistry reg = new AccountRegistry(new WispProperties(null, accounts, null, null, null, null));
+
+        check(reg, new Behaviour() {
+            public String viewerLogin(String token) {
+                throw new AssertionError("no token, so no GitHub call");
+            }
+
+            public ProjectMeta projectMeta(String t, String o, int n, String f) {
+                throw new AssertionError("no token, so no GitHub call");
+            }
+        }, OK_PING).run();
+
+        assertThat(output).contains("self-check github FAILED account=mike error=UncheckedIOException")
+                .contains("self-check temporal ok");
+    }
+
+    @Test
+    void errorsPropagate() throws Exception {
+        SelfCheck selfCheck = check(registry(false), new Behaviour() {
+            public String viewerLogin(String token) {
+                throw new OutOfMemoryError("simulated");
+            }
+
+            public ProjectMeta projectMeta(String t, String o, int n, String f) {
+                return null;
+            }
+        }, OK_PING);
+
+        assertThatThrownBy(selfCheck::run).isInstanceOf(OutOfMemoryError.class);
+    }
+
+    @Test
+    void checkedExceptionsAreLoggedNotThrown(CapturedOutput output) throws Exception {
+        check(registry(false), new Behaviour() {
+            public String viewerLogin(String token) {
+                return "octo";
+            }
+
+            public ProjectMeta projectMeta(String t, String o, int n, String f) {
+                return null;
+            }
+        }, () -> sneakyThrow(new java.io.IOException("socket closed"))).run();
+
+        assertThat(output).contains("self-check temporal FAILED error=IOException: socket closed");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable, R> R sneakyThrow(Throwable t) throws T {
+        throw (T) t;
     }
 
     @Test

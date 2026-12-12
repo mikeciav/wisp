@@ -18,7 +18,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * Deploy smoke test: once the app is up, proves each account's token reaches GitHub, its project board
- * has the configured statuses, and Temporal answers. Logs the outcome and never throws.
+ * has the configured statuses, and Temporal answers. Logs the outcome and never throws an {@link Exception}.
+ * {@link Error}s (out of memory, linkage problems) are deliberately not caught, so they crash visibly.
  */
 @Component
 @ConditionalOnProperty(name = "wisp.self-check.enabled", havingValue = "true")
@@ -51,14 +52,18 @@ public class SelfCheck {
         String token;
         try {
             token = accounts.githubToken(name);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             fail("github", name, e, null);
             return;
         }
         try {
             String login = github.viewerLogin(token);
+            if (login == null || login.isBlank()) {
+                log.warn("self-check github FAILED account={} error=blank login", name);
+                return;
+            }
             log.info("self-check github ok account={} login={}", name, login);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             fail("github", name, e, token);
             return;
         }
@@ -77,7 +82,7 @@ public class SelfCheck {
                 }
             }
             log.info("self-check project ok account={} statusOptions={} missing={}", name, options, missing);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             fail("project", name, e, token);
         }
     }
@@ -86,12 +91,12 @@ public class SelfCheck {
         String target = env.getProperty("spring.temporal.connection.target", "unknown");
         try {
             log.info("self-check temporal ok target={} {}", target, temporal.ping());
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             fail("temporal", null, e, null);
         }
     }
 
-    private static void fail(String part, String account, RuntimeException e, String token) {
+    private static void fail(String part, String account, Exception e, String token) {
         String message = String.valueOf(e.getMessage());
         if (token != null && !token.isEmpty()) {
             message = message.replace(token, "[redacted]");
