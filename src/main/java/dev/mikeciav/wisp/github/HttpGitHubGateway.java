@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Component
 public class HttpGitHubGateway implements GitHubGateway {
@@ -132,11 +134,11 @@ public class HttpGitHubGateway implements GitHubGateway {
 
     @Override
     public Optional<String> fileContent(String token, String repoFullName, String path) {
-        StringBuilder p = new StringBuilder("/repos/" + repoFullName + "/contents");
-        for (String seg : path.split("/")) {
-            p.append('/').append(enc(seg).replace("+", "%20"));
-        }
-        HttpResponse<String> r = raw(token, "GET", p.toString(), null, "application/vnd.github.raw+json");
+        String encodedPath = Arrays.stream(path.split("/"))
+                .map(seg -> enc(seg).replace("+", "%20"))
+                .collect(Collectors.joining("/"));
+        HttpResponse<String> r = raw(token, "GET", "/repos/" + repoFullName + "/contents/" + encodedPath, null,
+                "application/vnd.github.raw+json");
         if (r.statusCode() == 404) {
             return Optional.empty();
         }
