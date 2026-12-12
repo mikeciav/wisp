@@ -6,7 +6,7 @@ This doc is the full design, built from `docs/design-notes.md` (the brainstormin
 
 ## Why it exists
 
-Mike and his wife already point Claude sessions at issues by hand, all day. Wisp automates that hand-off: mark an issue ready, walk away, come back to a PR. It's also an architecture problem Mike finds interesting, which is part of why it's built on Temporal instead of a cron job and a database table.
+Mike and Stacey already point Claude sessions at issues by hand, all day. Wisp automates that hand-off: mark an issue ready, walk away, come back to a PR. It's also an architecture problem Mike finds interesting, which is part of why it's built on Temporal instead of a cron job and a database table.
 
 The closest off-the-shelf option, `anthropics/claude-code-action`, covers issue -> PR -> review but can't trigger on GitHub Projects v2 status changes. Mike's whole flow runs through a Projects board, so that's a deal-breaker. Claude runs on a Pro/Max **subscription** login, not API billing, since API billing for ~50 issues a month was estimated at $250-400.
 
@@ -44,9 +44,9 @@ The anti-goals - things that would make Wisp a failure even if it technically wo
 Here's what shapes the design, and why each one matters:
 
 - **Polling, not webhooks.** Creating a GitHub org failed with "Access is temporarily restricted". Project webhooks are org-only, and GitHub Apps can't see user-owned Projects. So Wisp polls about every 2 minutes.
-- **Personal accounts for now, a bot account later.** Wisp runs with two sets of credentials, Mike's and his wife's. Mike decided this. Each set is one GitHub token plus one Claude subscription login. Each person's repos run on that person's credentials **(call)**, so her issues use her subscription's quota, not his. The token types differ:
+- **Personal accounts for now, a bot account later.** Wisp runs with two sets of credentials, Mike's and Stacey's. Mike decided this. Each set is one GitHub token plus one Claude subscription login. Each person's repos run on that person's credentials **(call)**, so her issues use her subscription's quota, not his. The token types differ:
   - Mike uses a classic PAT with the `repo` and `project` scopes, since fine-grained tokens don't support user-owned Projects.
-  - His wife's repos are org-owned, so she can use a fine-grained token scoped to just those repos, if the org allows it.
+  - Stacey's repos are org-owned, so she can use a fine-grained token scoped to just those repos, if the org allows it.
   - Both tokens deliberately have **no `workflow` scope**.
 
   Moving to a bot account later only changes config.
@@ -54,7 +54,7 @@ Here's what shapes the design, and why each one matters:
   - Wisp can't tell its own comments from yours by author. So every comment it posts carries a hidden marker (see the State on GitHub section).
   - Reactions can't tell the difference either. If you add 👀 by hand, it would look like Wisp's. So "handled" is tracked in workflow state, and reactions are just a visible signal for humans (see the Review loop section).
   - GitHub doesn't notify you about your own @-mentions. So notifications go out through **ntfy** instead (see the Notifications section).
-  - You can't approve your own PRs. If his wife's org requires approvals, a teammate has to approve the PRs Wisp opens under her account.
+  - You can't approve your own PRs. If Stacey's org requires approvals, a teammate has to approve the PRs Wisp opens under her account.
 
   One important callout is the blast radius: Mike's classic PAT on the NUC can reach every repo he can. That's one more reason the agent never sees a GitHub token.
 - **No Java Agent SDK.** Wisp shells out to the `claude` CLI, which is also what makes the subscription login work.
@@ -125,10 +125,10 @@ wisp:
           in-review: "In review"
           needs-human: "Needs human"
           done: "Done"
-    wife:
-      github-token-file: /run/secrets/wife_github_pat
-      claude-token-file: /run/secrets/wife_claude_token
-      ntfy-topic: wisp-wife
+    stacey:
+      github-token-file: /run/secrets/stacey_github_pat
+      claude-token-file: /run/secrets/stacey_claude_token
+      ntfy-topic: wisp-stacey
       repos:
         - some-org/team-app
   agent:
@@ -410,7 +410,7 @@ Note that ntfy is reached over the home network, or over Tailscale when you're a
 
 Each job's secrets come from one of two sources:
 
-- **`railway`**, for his wife's team project. Wisp uses a Railway token scoped to the **dev** environment only. Railway's token scoping still needs verifying.
+- **`railway`**, for Stacey's team project. Wisp uses a Railway token scoped to the **dev** environment only. Railway's token scoping still needs verifying.
 - **`nuc`**, per-repo env files at `/srv/wisp/secrets/<owner>/<repo>.env`. Mike fills these in by hand over SSH, or a GitHub Actions workflow on a **self-hosted runner on the NUC** copies a `wisp` Environment's secrets into the file. That workflow has three guardrails:
   - It uses Environment-scoped secrets.
   - The runner runs as its own user, with write access only to the secrets directory.
@@ -420,7 +420,7 @@ Three rules apply whichever source a repo uses:
 
 - **Fail fast.** Every listed secret must exist before the job starts. Otherwise Wisp hands back with "missing `X`".
 - **Scan everything outgoing.** Before every push, PR body, comment and reply, Wisp scans the text and the pushed diff for known secret values. Anything with a match is blocked, and Wisp hands back instead. This scan exists from milestone 1, even though no secrets are loaded until milestone 3 **(call)**.
-- **Dev-grade secrets only.** Wisp's jobs get their own dev credentials wherever the team uses per-person accounts (e.g. Neon). Mike prefers Docker Compose Postgres in his wife's project over a Neon dev database. The fallback is a Neon branch per job.
+- **Dev-grade secrets only.** Wisp's jobs get their own dev credentials wherever the team uses per-person accounts (e.g. Neon). Mike prefers Docker Compose Postgres in Stacey's project over a Neon dev database. The fallback is a Neon branch per job.
 
 ## Per-job containers (milestone 3)
 
@@ -449,7 +449,7 @@ The work comes in four milestones:
 1. **Happy path.** Covers the poll via Schedule, both triggers, both accounts, the blocker check, claim, the workspace, the agent run, the Java commit, push and PR, "In review", hand-back with the retry cap, the usage-limit pause and auto-resume, ntfy notifications, the secret scan, the scrubbed agent environment and the Temporal UI search attributes.
 2. **Feedback loop.** Covers handled-ID tracking, reactions, debounce, write-access checks, batched revisions, replies, CI failures, merge/close handling and continue-as-new.
 3. **Hardening.** Covers per-job containers, per-job Compose projects, the `railway` and `nuc` secret providers and fail-fast secret checks, plus an optional status page.
-4. **Later.** A bot account to replace the personal credentials. A GitHub App with webhooks for his wife's org repos, keeping a slow reconcile poll as the safety net.
+4. **Later.** A bot account to replace the personal credentials. A GitHub App with webhooks for Stacey's org repos, keeping a slow reconcile poll as the safety net.
 
 ## Open questions
 

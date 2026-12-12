@@ -128,7 +128,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
-  - `AccountRegistryTest.mapsRepoToItsAccount`: accounts `mike` → `[mikeciav/wisp]` and `wife` → `[some-org/team-app]`. Assert `accountFor("some-org/team-app")` is `"wife"`.
+  - `AccountRegistryTest.mapsRepoToItsAccount`: accounts `mike` → `[mikeciav/wisp]` and `stacey` → `[some-org/team-app]`. Assert `accountFor("some-org/team-app")` is `"stacey"`.
   - `AccountRegistryTest.unknownRepoIsRejected`: `accountFor("x/y")` throws.
   - `AccountRegistryTest.readsTokensFromFilesTrimmed`: a temp file containing `"ghp_abc\n"` gives `"ghp_abc"`.
   - `StartupGuardTest.refusesAnthropicApiKey`: env `{ANTHROPIC_API_KEY: "x"}` throws with a message containing `ANTHROPIC_API_KEY`.

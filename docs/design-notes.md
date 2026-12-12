@@ -16,7 +16,7 @@ It lets Claude Code work through GitHub issues on its own:
 - It implements the work in an isolated environment and opens a PR.
 - It handles review feedback until the PR is merged.
 
-**Users:** Mike and his wife. It's small scale, with no need for
+**Users:** Mike and Stacey. It's small scale, with no need for
 Kubernetes; Docker Compose on the NUC is enough.
 
 **Why:** it automates what both of them already do by hand, which is
@@ -52,7 +52,7 @@ The trigger adapters sit in front of it.
 
 - **Mike:** a story on his **user-owned** Project board moves to the
   Status **"Ready for Claude"**.
-- **Wife:** while she works interactively, her agent files follow-up
+- **Stacey:** while she works interactively, her agent files follow-up
   issues and labels them **`claude:auto`**.
 - **Mechanism: polling every ~2 minutes.**
   - No GitHub App and no webhooks for now. Mike couldn't create an org
@@ -138,7 +138,7 @@ interactive.
 ## Identity and auth
 
 - A **machine user account** (one free per person under GitHub's terms),
-  set up as a collaborator on Mike's repos and invited into his wife's
+  set up as a collaborator on Mike's repos and invited into Stacey's
   org.
 - A classic PAT with the `repo` and `project` scopes. Fine-grained tokens
   don't support user-owned Projects.
@@ -165,7 +165,7 @@ interactive.
   starts that repo's compose services as a per-job compose project and
   network. The agent never gets the Docker socket.
 - **Secret sources:**
-  - **`railway`**, for his wife's team project: the team already shares
+  - **`railway`**, for Stacey's team project: the team already shares
     secrets in Railway. Use a token scoped to the **dev environment only,
     never production**.
   - **`nuc`**: per-repo env files on the NUC
@@ -183,7 +183,7 @@ interactive.
   secret values, and block anything that contains one.
 - **Dev-grade secrets only.** The bot gets its own credentials where the
   team uses per-person accounts (e.g. Neon).
-- Mike would prefer his wife's project use Docker Compose Postgres
+- Mike would prefer Stacey's project use Docker Compose Postgres
   instead of a Neon dev database. Fallback: create a Neon branch per job.
 
 ## Execution details (calls)
