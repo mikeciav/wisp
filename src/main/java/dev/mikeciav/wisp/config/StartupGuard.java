@@ -1,0 +1,80 @@
+package dev.mikeciav.wisp.config;
+
+import jakarta.annotation.PostConstruct;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Component;
+
+/**
+ * Validates configuration during context refresh (from {@code @PostConstruct}), so it runs before any
+ * ApplicationRunner or ApplicationReadyEvent listener.
+ */
+@Component
+public class StartupGuard {
+
+    private final WispProperties props;
+    private final Map<String, String> env;
+
+    public StartupGuard(WispProperties props, ObjectProvider<GuardEnv> env) {
+        this.props = props;
+        this.env = env.getIfAvailable(GuardEnv::system).vars();
+    }
+
+    @PostConstruct
+    void validate() {
+        check(env, props);
+    }
+
+    public static void check(Map<String, String> env, WispProperties props) {
+        if (env.containsKey("ANTHROPIC_API_KEY")) {
+            throw new IllegalStateException(
+                    "ANTHROPIC_API_KEY is set; Wisp must run on subscription tokens, so unset it");
+        }
+        Map<String, String> repoOwner = new HashMap<>();
+        props.accounts().forEach((name, account) -> {
+            requireToken(name, "github-token-file", account.githubTokenFile());
+            requireToken(name, "claude-token-file", account.claudeTokenFile());
+            ProjectProperties project = account.project();
+            if (project != null) {
+                if (project.owner() == null || project.owner().isBlank()) {
+                    throw new IllegalStateException("Account '" + name + "': project.owner is blank");
+                }
+                if (project.number() <= 0) {
+                    throw new IllegalStateException(
+                            "Account '" + name + "': project.number must be positive, was " + project.number());
+                }
+            }
+            for (String repo : account.repos()) {
+                String key = repo.toLowerCase(Locale.ROOT);
+                String previous = repoOwner.putIfAbsent(key, name);
+                if (previous != null && !previous.equals(name)) {
+                    throw new IllegalStateException("Repo " + key + " is listed under both accounts '"
+                            + previous + "' and '" + name + "'");
+                }
+            }
+        });
+    }
+
+    private static void requireToken(String account, String key, Path file) {
+        if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
+            throw new IllegalStateException(
+                    "Account '" + account + "': " + key + " is missing or unreadable: " + file);
+        }
+        String content;
+        try {
+            content = Files.readString(file).trim();
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                    "Account '" + account + "': " + key + " is missing or unreadable: " + file);
+        }
+        if (content.length() < AccountRegistry.MIN_SECRET_LENGTH) {
+            throw new IllegalStateException("Account '" + account + "': " + key + " content is shorter than "
+                    + AccountRegistry.MIN_SECRET_LENGTH + " characters, so it cannot be a real token");
+        }
+    }
+}
