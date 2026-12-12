@@ -15,7 +15,7 @@ Create the app and its volume first, since Wisp checks Temporal on startup. Run 
 
 ```bash
 fly apps create wisp-ap-temporal
-fly volumes create temporal_data -a wisp-ap-temporal -r iad -n 1   # holds /data/temporal.db
+fly volumes create temporal_data -a wisp-ap-temporal -r iad -s 1   # 1 GB, holds /data/temporal.db
 ```
 
 Then deploy it from its own folder:
@@ -24,6 +24,8 @@ Then deploy it from its own folder:
 cd deploy/fly-temporal
 fly deploy -a wisp-ap-temporal --ha=false   # one machine only - the volume can't be shared
 ```
+
+Please don't deploy it from the repo root with `-c deploy/fly-temporal/fly.toml`, since Fly then builds from the root folder and picks up Wisp's `Dockerfile` instead of Temporal's. The deploy looks fine, but the machine runs Wisp and exits.
 
 Important note: always pass `--ha=false`. By default Fly starts two machines for an app, and Temporal's volume can only attach to one, so a second machine would end up with no database. Wisp itself must be a single machine too, since two copies would both poll and start duplicate work.
 
