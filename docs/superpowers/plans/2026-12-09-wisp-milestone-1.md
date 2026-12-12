@@ -25,6 +25,7 @@
 - The agent never commits, pushes, or calls GitHub. Only Java activities do.
 - No GitHub token ever appears in a process's argv or in the agent's environment. Pass git auth through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` env vars of the git process only.
 - Wisp refuses to start if `ANTHROPIC_API_KEY` is set in its own environment.
+- **GitHub API: REST only** (Mike's decision, 2026-12-12). No GraphQL anywhere, including Projects v2, which uses the `/users/{user}/projectsV2/...` REST endpoints.
 - Labels: `claude:auto`, `claude:working`, `claude:needs-human`, `claude:paused`.
 - Project statuses come from config, with defaults `Ready for Claude`, `In progress`, `In review`, `Needs human`, `Done`.
 - Workflow ID: `issue:<owner>/<repo>#<n>`. Branch: `wisp/issue-<n>`. Schedule ID: `wisp-poll`.
@@ -59,7 +60,7 @@ src/main/java/dev/mikeciav/wisp/
              Workspace.java, AgentRequest.java, AgentStatus.java, AgentOutcome.java,
              UsageSnapshot.java, Eligibility.java, IssueWorkflowInput.java, IssueResult.java
   safety/    Marker.java, MarkerType.java, Markers.java, SecretScanner.java, SecretLeak.java
-  github/    GitHubGateway.java, HttpGitHubGateway.java, GraphQl.java,
+  github/    GitHubGateway.java, HttpGitHubGateway.java,
              ProjectMeta.java, GitHubActivities.java, GitHubActivitiesImpl.java
   git/       GitCli.java, GitActivities.java, GitActivitiesImpl.java
   agent/     StreamEvent.java, StreamJsonParser.java, UsageTracker.java, Sandbox.java,
@@ -123,11 +124,11 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
     - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
-  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it from an `ApplicationRunner` with `System.getenv()`.
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 15's `ScheduleBootstrap`) runs.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
-  - `AccountRegistryTest.mapsRepoToItsAccount`: accounts `mike` → `[mikeciav/wisp]` and `wife` → `[some-org/team-app]`. Assert `accountFor("some-org/team-app")` is `"wife"`.
+  - `AccountRegistryTest.mapsRepoToItsAccount`: accounts `mike` → `[mikeciav/wisp]` and `stacey` → `[some-org/team-app]`. Assert `accountFor("some-org/team-app")` is `"stacey"`.
   - `AccountRegistryTest.unknownRepoIsRejected`: `accountFor("x/y")` throws.
   - `AccountRegistryTest.readsTokensFromFilesTrimmed`: a temp file containing `"ghp_abc\n"` gives `"ghp_abc"`.
   - `StartupGuardTest.refusesAnthropicApiKey`: env `{ANTHROPIC_API_KEY: "x"}` throws with a message containing `ANTHROPIC_API_KEY`.
@@ -227,7 +228,6 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `Optional<String> fileContent(String token, String repoFullName, String path)`: `GET /repos/{r}/contents/{path}` with `Accept: application/vnd.github.raw+json`. A 404 means empty.
   - `void addLabel(...)`, `void removeLabel(...)` (a 404 is ignored) and `void ensureLabel(String token, String repoFullName, String name, String color)` (a 422 "already_exists" is ignored)
   - `int openPullRequest(String token, String repoFullName, String head, String base, String title, String body)`
-  - `String graphql(String token, String query, Map<String,Object> variables)`: returns the raw JSON `data`, and throws on `errors`. Task 6 builds on it.
 - Base URL is a constructor parameter (default `https://api.github.com`). Send headers `Authorization: Bearer <token>`, `X-GitHub-Api-Version: 2022-11-28` and `User-Agent: wisp`. A non-2xx response throws `GitHubException(int status, String body)`.
 
 - [ ] **Step 1:** Implement with `java.net.http.HttpClient` and Jackson.
@@ -238,35 +238,39 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `fileContent404IsEmpty`
   - `removeLabel404Ignored` and `ensureLabelAlreadyExistsIgnored`
   - `openPullRequestReturnsNumber`, asserting the JSON body has `head`, `base`, `title` and `body`
-  - `graphqlErrorsThrow`
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: GitHub REST gateway`.
 
 ---
 
-### Task 6: GitHub gateway - Projects v2 (GraphQL)
+### Task 6: GitHub gateway - Projects v2 (REST)
 
 **Files:**
-- Create: `github/GraphQl.java` (the query strings), `github/ProjectMeta.java`
-- Modify: `github/GitHubGateway.java` and `github/HttpGitHubGateway.java` (add the methods)
+- Create: `github/ProjectMeta.java`
+- Modify: `github/GitHubGateway.java` and `github/HttpGitHubGateway.java` (add the methods). Remove the `graphql(...)` method and its test from Task 5, since the API is REST only.
 - Test: `github/HttpGitHubGatewayProjectTest.java`
 
 **Interfaces:**
-- Produces:
-  - `record ProjectMeta(String projectId, String statusFieldId, Map<String,String> optionIdsByName)`
-  - `ProjectMeta projectMeta(String token, String owner, int number, String statusField)`: `user(login){ projectV2(number){ id field(name){ … on ProjectV2SingleSelectField { id options { id name } } } } }`
-  - `List<IssueRef> projectIssuesWithStatus(String token, String owner, int number, String statusField, String statusName)`: pages through `items(first:100, after:$cursor)`. It reads `fieldValueByName(name:$statusField){ … on ProjectV2ItemFieldSingleSelectValue { name } }` and `content{ … on Issue { number state repository { nameWithOwner } } }`, and keeps only OPEN issues whose status matches. Draft items (no `Issue` content) are skipped.
-  - `Optional<String> projectItemId(String token, IssueRef, String projectId)`: `repository(owner,name){ issue(number){ projectItems(first:50){ nodes { id project { id } } } } }`
-  - `void setProjectStatus(String token, ProjectMeta, String itemId, String statusName)`: runs the `updateProjectV2ItemFieldValue` mutation with `singleSelectOptionId`. An unknown status name throws `IllegalArgumentException` naming it.
+- Produces (these methods reuse Task 5's HTTP plumbing, headers, `Link` pagination and `GitHubException`):
+  - `record ProjectMeta(String owner, int number, long statusFieldId, Map<String,String> optionIdsByName)`
+  - `ProjectMeta projectMeta(String token, String owner, int number, String statusField)`: `GET /users/{owner}/projectsV2/{number}/fields`, paginated. It finds the field with `data_type == "single_select"` whose `name` equals `statusField`, and maps each option's `name.raw` to its `id` (option IDs are strings like `"47fc9ee4"`). A missing field throws `IllegalArgumentException` naming it.
+  - `List<ProjectItem> projectItems(String token, ProjectMeta meta)`, with `record ProjectItem(long itemId, IssueRef issue, boolean open, String status /* nullable */)` nested in `GitHubGateway`. It makes **one pass over the board** and returns only `Issue` items, with lowercase repo names. This was added after the PR #5 review. Callers fetch it once per poll and reuse it, and the two methods below are thin filters over it.
+  - `List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName)`: `GET /users/{owner}/projectsV2/{number}/items?fields={statusFieldId}&per_page=100`, paginated via `Link`. It keeps items with `content_type == "Issue"`, `content.state == "open"`, and the Status field's `value.name.raw == statusName`. The `IssueRef` comes from `content.repository_url` (`…/repos/{owner}/{repo}`) and `content.number`. Draft items and PRs are skipped.
+  - `Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue)`: pages through the same items list and returns the `id` of the item whose content matches `issue` (repo compared case-insensitively). Empty if the issue isn't on the board.
+  - `void setProjectStatus(String token, ProjectMeta meta, long itemId, String statusName)`: `PATCH /users/{owner}/projectsV2/{number}/items/{itemId}`, setting the Status field to the option ID for `statusName`. **Before implementing, read the official "Update project item for user" section at https://docs.github.com/en/rest/projects/items to confirm the request-body shape**, e.g. `{"fields":[{"id":<statusFieldId>,"value":"<optionId>"}]}`, and record the confirmed shape and the doc URL in the report. An unknown status name throws `IllegalArgumentException` naming it.
+- Response shapes, verified live on 2026-12-12 against `/users/mikeciav/projectsV2/1`:
+  - A field option looks like `{"id":"47fc9ee4","name":{"raw":"In progress","html":"In progress"},…}`.
+  - An item with `?fields=` looks like `{"id":331492625,"content_type":"Issue","content":{"number":1,"state":"open","repository_url":"https://api.github.com/repos/mikeciav/tower-defense-poc",…},"fields":[{"id":456853983,"name":"Status","data_type":"single_select","value":{"id":"98236657","name":{"raw":"Done",…}}}]}`.
 
 - [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the tests** (`StubHttpServer` with canned GraphQL responses):
-  - `projectIssuesFilterByStatusSkipDraftsAndPaginate`: two pages (`pageInfo.hasNextPage`). They contain one draft, one closed issue, one issue in "Ready for Claude" and one in "In progress", and the result is exactly the ready one.
-  - `projectMetaMapsOptions`
-  - `setStatusSendsOptionId`: asserts the mutation's variables contain the option ID for "In review".
+- [ ] **Step 2: Write the tests** (`StubHttpServer` with canned REST responses in the shapes above):
+  - `projectIssuesFilterByStatusSkipDraftsAndPaginate`: two pages, linked via the `Link` header. They contain one draft (`content_type` `"DraftIssue"`), one closed issue, one issue in "Ready for Claude" and one in "In progress". The result is exactly the ready one. Assert the request carried `fields=<statusFieldId>`.
+  - `projectMetaMapsOptions` and `projectMetaMissingFieldThrows`
+  - `projectItemIdFindsMatchingIssueCaseInsensitively` and `projectItemIdEmptyWhenNotOnBoard`
+  - `setStatusSendsOptionId`: asserts a `PATCH` to the item path, with a body carrying the field ID and the option ID for "In review".
   - `setStatusUnknownNameThrows`
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
-- [ ] **Step 4: Commit** with `feat: GitHub Projects v2 gateway`.
+- [ ] **Step 4: Commit** with `feat: GitHub Projects v2 REST gateway`.
 
 ---
 
@@ -406,7 +410,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - when `pauseSummary` is set, a "Where the last run left off" section plus "The branch already contains work in progress";
     - the fixed rules: don't commit, don't push, don't call GitHub or `gh`, and write the result JSON to `$WISP_RESULT` with the fields `status`, `summary`, `prTitle`, `commitMessage` and `handback`.
   - `@ActivityInterface GitHubActivities`:
-    - `List<Candidate> findCandidates(String account)`: labelled issues per allowlisted repo, plus Project issues in READY (if the account has a project). The two are merged by `IssueRef`. Signals: `LABEL` if the issue has `claude:auto`. `PROJECT` if the account has a project and `projectItemId` is present for that issue. Issues outside the allowlist are dropped.
+    - `List<Candidate> findCandidates(String account)`: labelled issues per allowlisted repo, plus Project issues in READY (if the account has a project). The two are merged by `IssueRef`. Signals: `LABEL` if the issue has `claude:auto`. `PROJECT` if the account has a project and `projectItemId(token, meta, issue)` is present. Issues outside the allowlist are dropped.
     - `Eligibility checkEligibility(Candidate c)`:
       - no `.wisp.yml` gives `NOT_OPTED_IN`;
       - `handbacks` = the number of comments whose author is the account's `viewerLogin` and whose marker is `HANDBACK`;
@@ -427,7 +431,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `int openPullRequest(IssueRef issue, String account, Workspace ws, String title, String summary)`: the body is `summary + "\n\nCloses #" + n`. It scans the title and body first.
 - `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
 
-- [ ] **Step 1:** Implement. Cache `ProjectMeta` and `viewerLogin` per account for the process lifetime.
+- [ ] **Step 1:** Implement. Cache `ProjectMeta` and `viewerLogin` per account for the process lifetime. Fetch `projectItems` **once per `findCandidates` call** and derive both the READY issues and the `PROJECT` signal from that one list. Never call `projectItemId` per candidate. `setStatus` and `stillPaused` may call `projectItems` once each. Gateway `IssueRef`s are already lowercase, so merge candidates by `IssueRef` equality.
 - [ ] **Step 2: Write the tests.**
   - `PromptBuilderTest.includesTrustedCommentsAndNotPlannedNote`
   - `PromptBuilderTest.includesPauseSectionOnlyWhenResuming`

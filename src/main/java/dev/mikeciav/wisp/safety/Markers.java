@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 public final class Markers {
 
@@ -14,10 +15,11 @@ public final class Markers {
     private Markers() {}
 
     public static String render(Marker marker) {
-        StringBuilder sb = new StringBuilder("<!-- wisp:").append(marker.type().wireName());
         // sorted for deterministic output
-        new TreeMap<>(marker.attrs()).forEach((k, v) -> sb.append(' ').append(k).append('=').append(v));
-        return sb.append(" -->").toString();
+        String attrs = new TreeMap<>(marker.attrs()).entrySet().stream()
+                .map(e -> e.getKey() + "=" + e.getValue())
+                .collect(Collectors.joining(" "));
+        return "<!-- wisp:" + marker.type().wireName() + (attrs.isEmpty() ? "" : " " + attrs) + " -->";
     }
 
     public static String withMarker(Marker marker, String text) {
