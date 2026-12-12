@@ -10,7 +10,7 @@ class SecretLeakTest {
 
     @Test
     void failureIsNonRetryableTypedAndCarriesNamesAsDetails() {
-        List<String> names = List.of("mike github token", "wife claude token");
+        List<String> names = List.of("mike github token", "stacey claude token");
         ApplicationFailure f = SecretLeak.of(names);
 
         assertThat(f.isNonRetryable()).isTrue();
