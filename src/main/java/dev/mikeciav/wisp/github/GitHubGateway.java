@@ -5,7 +5,6 @@ import dev.mikeciav.wisp.model.IssueComment;
 import dev.mikeciav.wisp.model.IssueRef;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -40,6 +39,15 @@ public interface GitHubGateway {
 
     int openPullRequest(String token, String repoFullName, String head, String base, String title, String body);
 
-    /** Returns the raw JSON of {@code data}; throws on {@code errors}. */
-    String graphql(String token, String query, Map<String, Object> variables);
+    /** Looks up the Status field and its options on a user-owned Projects v2 board (REST). */
+    ProjectMeta projectMeta(String token, String owner, int number, String statusField);
+
+    /** Open issues on the board whose Status is {@code statusName}; drafts and PRs are skipped. */
+    List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName);
+
+    /** The board item ID for an issue, or empty if the issue is not on the board. */
+    Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue);
+
+    /** Sets the item's Status to {@code statusName}. */
+    void setProjectStatus(String token, ProjectMeta meta, long itemId, String statusName);
 }

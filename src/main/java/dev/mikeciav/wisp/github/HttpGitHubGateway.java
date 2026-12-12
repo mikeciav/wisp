@@ -173,16 +173,99 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     @Override
-    public String graphql(String token, String query, Map<String, Object> variables) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("query", query);
-        payload.put("variables", variables == null ? Map.of() : variables);
-        JsonNode root = json(send(token, "POST", "/graphql", payload, null));
-        JsonNode errors = root.path("errors");
-        if (errors.isArray() && !errors.isEmpty()) {
-            throw new GitHubException(200, errors.toString());
+    public ProjectMeta projectMeta(String token, String owner, int number, String statusField) {
+        for (JsonNode f : paginate(token, baseUrl + projectPath(owner, number) + "/fields?per_page=100")) {
+            if (!"single_select".equals(f.path("data_type").asText()) || !statusField.equals(f.path("name").asText())) {
+                continue;
+            }
+            Map<String, String> options = new LinkedHashMap<>();
+            for (JsonNode o : f.path("options")) {
+                options.put(o.path("name").path("raw").asText(), o.path("id").asText());
+            }
+            return new ProjectMeta(owner, number, f.path("id").asLong(), options);
         }
-        return root.path("data").toString();
+        throw new IllegalArgumentException("Project " + owner + "/" + number
+                + " has no single-select field named '" + statusField + "'");
+    }
+
+    @Override
+    public List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName) {
+        List<IssueRef> result = new ArrayList<>();
+        for (JsonNode item : projectItems(token, meta)) {
+            IssueRef ref = openIssueRef(item);
+            if (ref != null && statusName.equals(statusOf(item, meta))) {
+                result.add(ref);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue) {
+        for (JsonNode item : projectItems(token, meta)) {
+            if (!"Issue".equals(item.path("content_type").asText())) {
+                continue;
+            }
+            JsonNode content = item.path("content");
+            String repo = repoFullNameOf(content);
+            if (repo != null && repo.equalsIgnoreCase(issue.repoFullName())
+                    && content.path("number").asInt() == issue.number()) {
+                return Optional.of(item.path("id").asLong());
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public void setProjectStatus(String token, ProjectMeta meta, long itemId, String statusName) {
+        String optionId = meta.optionIdsByName().get(statusName);
+        if (optionId == null) {
+            throw new IllegalArgumentException("Project " + meta.owner() + "/" + meta.number()
+                    + " has no Status option named '" + statusName + "'");
+        }
+        Map<String, Object> field = new LinkedHashMap<>();
+        field.put("id", meta.statusFieldId());
+        field.put("value", optionId);
+        send(token, "PATCH", projectPath(meta.owner(), meta.number()) + "/items/" + itemId,
+                Map.of("fields", List.of(field)), null);
+    }
+
+    private List<JsonNode> projectItems(String token, ProjectMeta meta) {
+        return paginate(token, baseUrl + projectPath(meta.owner(), meta.number())
+                + "/items?fields=" + meta.statusFieldId() + "&per_page=100");
+    }
+
+    private static String projectPath(String owner, int number) {
+        return "/users/" + enc(owner) + "/projectsV2/" + number;
+    }
+
+    /** repository_url is {@code …/repos/{owner}/{repo}}; returns {@code owner/repo} or null. */
+    private static String repoFullNameOf(JsonNode content) {
+        String[] parts = content.path("repository_url").asText("").split("/");
+        return parts.length >= 2 && !parts[parts.length - 1].isEmpty()
+                ? parts[parts.length - 2] + "/" + parts[parts.length - 1] : null;
+    }
+
+    private static IssueRef openIssueRef(JsonNode item) {
+        if (!"Issue".equals(item.path("content_type").asText())) {
+            return null;
+        }
+        JsonNode content = item.path("content");
+        String repo = repoFullNameOf(content);
+        if (repo == null || !"open".equals(content.path("state").asText())) {
+            return null;
+        }
+        return ref(repo, content.path("number").asInt());
+    }
+
+    private static String statusOf(JsonNode item, ProjectMeta meta) {
+        for (JsonNode f : item.path("fields")) {
+            if (f.path("id").asLong() == meta.statusFieldId()) {
+                JsonNode v = f.path("value");
+                return v.isNull() || v.isMissingNode() ? null : v.path("name").path("raw").asText(null);
+            }
+        }
+        return null;
     }
 
     // ---- plumbing ----

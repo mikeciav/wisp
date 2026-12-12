@@ -192,18 +192,4 @@ class HttpGitHubGatewayRestTest {
         assertThat(body.path("title").asText()).isEqualTo("Title");
         assertThat(body.path("body").asText()).isEqualTo("Body");
     }
-
-    @Test
-    void graphqlReturnsData() {
-        stub.queue("POST", "/graphql", 200, "{\"data\":{\"viewer\":{\"login\":\"m\"}}}");
-        assertThat(gh.graphql(T, "query { viewer { login } }", Map.of())).isEqualTo("{\"viewer\":{\"login\":\"m\"}}");
-    }
-
-    @Test
-    void graphqlErrorsThrow() {
-        stub.queue("POST", "/graphql", 200, "{\"errors\":[{\"message\":\"bad\"}],\"data\":null}");
-        assertThatThrownBy(() -> gh.graphql(T, "query { x }", Map.of()))
-                .isInstanceOf(GitHubException.class)
-                .hasMessageContaining("bad");
-    }
 }

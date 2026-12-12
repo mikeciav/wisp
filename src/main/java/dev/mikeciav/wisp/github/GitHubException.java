@@ -1,6 +1,6 @@
 package dev.mikeciav.wisp.github;
 
-/** A non-2xx GitHub response, or a GraphQL error. Never carries a token. */
+/** A non-2xx GitHub response. Never carries a token. */
 public class GitHubException extends RuntimeException {
 
     private final int status;
