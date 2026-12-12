@@ -716,6 +716,21 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
+### Task 17 (optional, deferred): Overnight shutdown on Fly when idle
+
+Not part of M1's critical path. Mike asked for this to be kept on the pile (2026-12-12). It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 14 and 15, if at all.
+
+- **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
+- **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).
+- **Wisp answers the question, not the GitHub Action,** so the GitHub tokens stay out of repo secrets. `PollWorkflow` runs per schedule tick and then completes, so it can't hold a query. Instead, have `poll()` return a small summary (candidate count found), and decide idle from Temporal alone:
+  - `temporal workflow count --query 'WorkflowType="IssueWorkflow" AND ExecutionStatus="Running"'` is `0`, and
+  - the latest completed `PollWorkflow` run (newer than 10 minutes) reported `0` candidates.
+- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly scale count 0` on both apps only when idle. A 07:00 run scales both back to 1 (Temporal first).
+- **Needs:** a Fly token that can SSH into and scale both apps (today's deploy token covers only `wisp-ap`).
+- **Accepted trade-off:** an issue labeled after shutdown waits until the morning start. Waking on a label would need webhooks, which v1 doesn't use.
+
+---
+
 ## Notes for the executor
 
 - M1 ends the workflow at `PR_OPENED`. Merge and close handling, the review loop, and deleting the remote branch are milestone 2. Until then, GitHub's built-in Project workflow ("Item closed → Done") moves merged issues.
