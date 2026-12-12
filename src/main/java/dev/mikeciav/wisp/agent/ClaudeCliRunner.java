@@ -1,0 +1,388 @@
+package dev.mikeciav.wisp.agent;
+
+import dev.mikeciav.wisp.config.AccountRegistry;
+import dev.mikeciav.wisp.config.WispProperties;
+import dev.mikeciav.wisp.model.AgentRequest;
+import dev.mikeciav.wisp.model.UsageSnapshot;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.GroupPrincipal;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+/**
+ * Runs the Claude CLI on a worktree inside the sandbox. The prompt goes in on stdin and the token in the
+ * environment, never in argv. Every stdout line is redacted and teed to a per-run stream log outside the worktree.
+ */
+@Component
+public class ClaudeCliRunner {
+
+    /** {@code outputTail} is the redacted end of stderr and stdout, for failure messages. */
+    public record RunResult(
+            int exit,
+            String sessionId,
+            UsageSnapshot lastUsage,
+            boolean pausedForUsage,
+            Path resultFile,
+            Path streamLog,
+            String outputTail) {}
+
+    static final String AGENT_PATH = "/usr/local/bin:/usr/bin:/bin";
+    static final int TAIL_CHARS = 4_000;
+    private static final String AGENT_GROUP = "agent";
+    private static final Duration DEFAULT_TICK = Duration.ofSeconds(30);
+    private static final Duration SIGINT_GRACE = Duration.ofSeconds(20);
+    private static final Duration DRAIN_GRACE = Duration.ofSeconds(10);
+
+    /** Blocking pipe work gets virtual threads, off the common pool. */
+    private static final ExecutorService THREADS = Executors.newVirtualThreadPerTaskExecutor();
+
+    private final WispProperties props;
+    private final AccountRegistry accounts;
+    private final UsageTracker tracker;
+    private final Sandbox sandbox;
+    private final Clock clock;
+    private final Duration tick;
+
+    @Autowired
+    public ClaudeCliRunner(WispProperties props, AccountRegistry accounts, UsageTracker tracker) {
+        this(props, accounts, tracker, Sandbox.forMode(props.agent().sandbox()), Clock.systemUTC(), DEFAULT_TICK);
+    }
+
+    ClaudeCliRunner(WispProperties props, AccountRegistry accounts, UsageTracker tracker, Sandbox sandbox,
+            Clock clock, Duration tick) {
+        this.props = props;
+        this.accounts = accounts;
+        this.tracker = tracker;
+        this.sandbox = sandbox;
+        this.clock = clock;
+        this.tick = tick;
+    }
+
+    static List<String> command(String claudeBinary) {
+        return List.of(claudeBinary, "-p", "--output-format", "stream-json", "--verbose",
+                "--dangerously-skip-permissions");
+    }
+
+    /** The whole agent environment: nothing is inherited from Wisp. */
+    Map<String, String> agentEnv(String account, String claudeToken, Path resultFile) {
+        Map<String, String> env = new LinkedHashMap<>();
+        env.put("PATH", AGENT_PATH);
+        env.put("HOME", props.paths().agentHomes().resolve(account).toString());
+        env.put("CLAUDE_CODE_OAUTH_TOKEN", claudeToken);
+        env.put("WISP_RESULT", resultFile.toString());
+        env.put("DISABLE_AUTOUPDATER", "1");
+        return env;
+    }
+
+    public RunResult run(AgentRequest req, Consumer<StreamEvent> onEvent) {
+        return run(req, onEvent, () -> {});
+    }
+
+    /**
+     * Runs the agent to completion. {@code onEvent} sees every stream event and {@code onTick} runs on a timer
+     * while the process lives; if either throws, the process is killed and the exception is rethrown here.
+     */
+    public RunResult run(AgentRequest req, Consumer<StreamEvent> onEvent, Runnable onTick) {
+        Path workDir = Path.of(req.workspacePath()).toAbsolutePath().normalize();
+        Path runDir = props.paths().work().toAbsolutePath().normalize().resolveSibling("runs")
+                .resolve(UUID.randomUUID().toString());
+        if (runDir.startsWith(workDir)) {
+            throw new IllegalArgumentException("Run directory would be inside the worktree: " + workDir);
+        }
+        Path resultDir = runDir.resolve("result");
+        Path resultFile = resultDir.resolve("result-" + UUID.randomUUID() + ".json");
+        Path streamLog = runDir.resolve("stream.jsonl");
+        boolean returned = false;
+        try {
+            Files.createDirectories(resultDir);
+            if (sandbox instanceof SetprivSandbox) {
+                shareWithAgent(resultDir);
+            }
+            String token = accounts.claudeToken(req.account());
+            List<String> secrets = new ArrayList<>(accounts.namedSecretValues().values());
+            secrets.add(token);
+            Redactor redactor = new Redactor(secrets);
+            ProcessBuilder pb = sandbox.wrap(command(props.agent().claudeBinary()), workDir,
+                    agentEnv(req.account(), token, resultFile));
+            Process p;
+            try {
+                p = pb.start();
+            } catch (IOException e) {
+                throw new UncheckedIOException("Could not start the Claude CLI: " + redactor.apply(e.getMessage()), e);
+            }
+            RunResult result = supervise(p, req, onEvent, onTick, redactor, resultFile, streamLog);
+            returned = true;
+            return result;
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not prepare the run directory " + runDir, e);
+        } finally {
+            if (!returned) {
+                deleteTree(resultDir);
+            }
+        }
+    }
+
+    private RunResult supervise(Process p, AgentRequest req, Consumer<StreamEvent> onEvent, Runnable onTick,
+            Redactor redactor, Path resultFile, Path streamLog) throws IOException {
+        State state = new State();
+        Tail stdoutTail = new Tail(TAIL_CHARS / 2);
+        Tail stderrTail = new Tail(TAIL_CHARS / 2);
+        Writer log = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8);
+
+        THREADS.submit(() -> writePrompt(p, req.prompt()));
+        Future<?> stderr = THREADS.submit(() -> drain(p.getErrorStream(), state, line -> stderrTail.append(redactor.apply(line))));
+        Future<?> stdout = THREADS.submit(() -> drain(p.getInputStream(), state, line -> {
+            String safe = redactor.apply(line);
+            write(log, safe);
+            stdoutTail.append(safe);
+            handle(StreamJsonParser.parse(line, clock.instant()), p, req, onEvent, state);
+        }));
+
+        try (log) {
+            try {
+                while (!p.waitFor(tick.toMillis(), TimeUnit.MILLISECONDS)) {
+                    if (state.failure.get() == null) {
+                        onTick.run();
+                    } else {
+                        // A drain or callback failed and stopped reading: don't leave the CLI blocked on a pipe.
+                        destroyTree(p);
+                    }
+                }
+            } catch (InterruptedException e) {
+                destroyTree(p);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while waiting for the Claude CLI", e);
+            } catch (RuntimeException e) {
+                destroyTree(p);
+                throw e;
+            }
+            finishDraining(p, state, stdout, stderr);
+        }
+        RuntimeException failure = state.failure.get();
+        if (failure != null) {
+            throw failure;
+        }
+        String tail = "stderr: " + stderrTail.text() + "\nstdout: " + stdoutTail.text();
+        return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), resultFile,
+                streamLog, tail);
+    }
+
+    private void handle(StreamEvent ev, Process p, AgentRequest req, Consumer<StreamEvent> onEvent, State state) {
+        if (ev instanceof StreamEvent.Init init && init.sessionId() != null) {
+            state.sessionId = init.sessionId();
+        } else if (ev instanceof StreamEvent.RateLimit rl) {
+            tracker.record(req.account(), rl.usage());
+            state.lastUsage = rl.usage();
+            if (rl.usage().over(req.usagePauseAt()) && state.paused.compareAndSet(false, true)) {
+                interrupt(p);
+            }
+        }
+        if (state.failure.get() != null) {
+            return;
+        }
+        try {
+            onEvent.accept(ev);
+        } catch (RuntimeException e) {
+            state.failure.compareAndSet(null, e);
+            destroyTree(p);
+        }
+    }
+
+    /** SIGINT lets the CLI save its session; if it is still alive after the grace period it is killed. */
+    private static void interrupt(Process p) {
+        try {
+            Process kill = new ProcessBuilder("kill", "-INT", String.valueOf(p.pid()))
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            kill.waitFor(5, TimeUnit.SECONDS);
+        } catch (IOException e) {
+            // Fall through to the forced kill below.
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        THREADS.submit(() -> {
+            if (!p.waitFor(SIGINT_GRACE.toMillis(), TimeUnit.MILLISECONDS)) {
+                destroyTree(p);
+            }
+            return null;
+        });
+    }
+
+    /**
+     * Waits for the pipes to hit EOF. A leftover descendant can hold a pipe open after the CLI exits, so after a
+     * grace period the descendants are killed and the pipes closed.
+     */
+    private static void finishDraining(Process p, State state, Future<?>... drains) {
+        if (await(drains, DRAIN_GRACE)) {
+            return;
+        }
+        state.abandoned.set(true);
+        p.descendants().forEach(ProcessHandle::destroyForcibly);
+        closeQuietly(p.getInputStream());
+        closeQuietly(p.getErrorStream());
+        await(drains, Duration.ofSeconds(2));
+    }
+
+    private static boolean await(Future<?>[] futures, Duration limit) {
+        long deadline = System.nanoTime() + limit.toNanos();
+        for (Future<?> f : futures) {
+            try {
+                f.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                return false;
+            } catch (ExecutionException e) {
+                // Drain tasks record their own failures.
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void drain(InputStream in, State state, Consumer<String> onLine) {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                onLine.accept(line);
+            }
+        } catch (IOException e) {
+            if (!state.abandoned.get()) {
+                state.failure.compareAndSet(null, new UncheckedIOException("Reading Claude CLI output failed", e));
+            }
+        } catch (UncheckedIOException e) {
+            state.failure.compareAndSet(null, e);
+        }
+    }
+
+    private static void writePrompt(Process p, String prompt) {
+        try (OutputStream in = p.getOutputStream()) {
+            in.write(prompt.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            // The CLI exited before reading all of stdin; its exit code tells the story.
+        }
+    }
+
+    private static void write(Writer log, String line) {
+        try {
+            log.write(line);
+            log.write('\n');
+            log.flush();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Writing the stream log failed", e);
+        }
+    }
+
+    private static void destroyTree(Process p) {
+        p.descendants().forEach(ProcessHandle::destroyForcibly);
+        p.destroyForcibly();
+    }
+
+    private static void closeQuietly(InputStream in) {
+        try {
+            in.close();
+        } catch (IOException e) {
+            // Nothing more to do.
+        }
+    }
+
+    /** Lets the agent user write the result file: group agent, mode 0770. */
+    private static void shareWithAgent(Path dir) throws IOException {
+        GroupPrincipal group = dir.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByGroupName(AGENT_GROUP);
+        Files.getFileAttributeView(dir, PosixFileAttributeView.class).setGroup(group);
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxrwx---"));
+    }
+
+    static void deleteTree(Path dir) {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static final class State {
+        volatile String sessionId;
+        volatile UsageSnapshot lastUsage;
+        final AtomicBoolean paused = new AtomicBoolean();
+        final AtomicBoolean abandoned = new AtomicBoolean();
+        final AtomicReference<RuntimeException> failure = new AtomicReference<>();
+    }
+
+    /** Replaces known secret values with "***". */
+    static final class Redactor {
+        private final List<String> values;
+
+        Redactor(List<String> values) {
+            this.values = values.stream().filter(v -> v != null && v.length() >= AccountRegistry.MIN_SECRET_LENGTH).toList();
+        }
+
+        String apply(String text) {
+            if (text == null) {
+                return "";
+            }
+            String out = text;
+            for (String v : values) {
+                out = out.replace(v, "***");
+            }
+            return out;
+        }
+    }
+
+    /** The last {@code max} characters of the lines appended to it. */
+    static final class Tail {
+        private final int max;
+        private final StringBuilder buf = new StringBuilder();
+
+        Tail(int max) {
+            this.max = max;
+        }
+
+        synchronized void append(String line) {
+            buf.append(line).append('\n');
+            if (buf.length() > 2 * max) {
+                buf.delete(0, buf.length() - max);
+            }
+        }
+
+        synchronized String text() {
+            String s = buf.toString().strip();
+            return s.length() <= max ? s : s.substring(s.length() - max);
+        }
+    }
+}
