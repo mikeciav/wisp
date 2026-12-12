@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"sess-over"}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "unifiedWindows": {"five_hour": {"utilization": 0.30, "resetsAt": 1796884200, "status": "allowed"}, "seven_day": {"utilization": 0.93, "resetsAt": 1797127200, "status": "allowed_warning"}}}}
