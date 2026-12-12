@@ -143,7 +143,7 @@ wisp:
     max-handbacks: 3
 ```
 
-The `repos` allowlist **(call)** matters more than it looks. A GitHub search for `label:claude:auto` with no repo qualifier would match every public issue on GitHub with that label. Wisp only considers issues in allowlisted repos that also have a `.wisp.yml` committed on their default branch.
+The `repos` allowlist **(call)** matters more than it looks. Wisp lists labelled issues per repo, and only for repos on the list, so a stray `claude:auto` label elsewhere never matters. Wisp only considers issues in allowlisted repos that also have a `.wisp.yml` committed on their default branch.
 
 The allowlist also decides whose credentials an issue runs on. A repo belongs to exactly one account, and every GitHub call and agent run for that repo's issues uses that account's token and Claude login. Note that a repo listed under both accounts is a config error, and Wisp refuses to start.
 
@@ -170,7 +170,7 @@ A Temporal **Schedule** starts a short `PollWorkflow` every 2 minutes, with the 
 Each poll does five things:
 
 1. **Finds Project candidates.** The REST Projects API (`GET /users/{owner}/projectsV2/{number}/items?fields=<status field>`) lists items on Mike's Project whose Status is "Ready for Claude". Draft items and issues outside the allowlist are ignored.
-2. **Finds label candidates.** A search for `is:issue is:open label:"claude:auto"` runs, scoped with a `repo:` qualifier per allowlisted repo.
+2. **Finds label candidates.** For each allowlisted repo, `GET /repos/{owner}/{repo}/issues?labels=claude:auto&state=open` lists the open issues that carry the label. Pull requests in the response are skipped.
 3. **Checks blockers.** For each candidate, it reads the native issue dependencies (`blocked_by`). If any blocker is still open, the issue is skipped this round. The first time that happens, the poll posts one "Waiting on #N" comment. It recognizes its own earlier comment by a hidden marker (see the State on GitHub section), so the comment is never repeated.
 4. **Checks the retry cap.** See the When the agent can't finish section.
 5. **Starts the workflow.** It starts `IssueWorkflow` with the ID `issue:<owner>/<repo>#<n>`, using the "allow duplicate" ID reuse policy. If a run is already going, the "already started" error is expected and ignored. That's how a re-found issue doesn't get a second run.
@@ -186,7 +186,7 @@ Note that a blocker closed as "not planned" counts as closed. The agent's prompt
 Wisp marks the issue as taken, so the next poll doesn't find it again:
 
 - For a Project trigger, it moves the card to "In progress".
-- For a label trigger, it swaps `claude:auto` for `claude:working` **(call)**. Without the swap, an issue whose PR was closed unmerged would match the search again and loop forever.
+- For a label trigger, it swaps `claude:auto` for `claude:working` **(call)**. Without the swap, an issue whose PR was closed unmerged would match the label query again and loop forever.
 
 But what if an issue matches both triggers, say it's labelled `claude:auto` and also sits on the Project? Wisp updates **both signals** at every status change: the label swaps and the card moves **(call)**. The workflow state records which signals the issue has (a set, not one trigger type), so neither one is left stale and re-found by the next poll. The same rule applies at every later status change - "In review", hand-back, merge and close.
 
