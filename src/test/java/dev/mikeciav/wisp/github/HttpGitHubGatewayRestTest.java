@@ -209,4 +209,27 @@ class HttpGitHubGatewayRestTest {
         stub.queue("GET", "/blob/a", 200, "hello");
         assertThat(gh.fileContent(T, "o/r", "a.txt")).contains("hello");
     }
+
+    @Test
+    void crossHostRedirectDropsAuthorization() {
+        try (StubHttpServer other = new StubHttpServer()) {
+            other.queue("GET", "/blob/b", 200, "elsewhere");
+            stub.queue("GET", "/repos/o/r/contents/b.txt", 302, "", Map.of("Location", other.baseUrl() + "/blob/b"));
+            assertThat(gh.fileContent(T, "o/r", "b.txt")).contains("elsewhere");
+            assertThat(stub.lastRequest().header("Authorization")).isEqualTo("Bearer " + T);
+            assertThat(other.requests()).hasSize(1);
+            assertThat(other.lastRequest().header("Authorization")).isNull();
+        }
+    }
+
+    @Test
+    void tooManyRedirectsThrow() {
+        for (int i = 0; i < 5; i++) {
+            stub.queue("GET", "/repos/o/r/contents/loop.txt", 302, "", Map.of("Location", stub.baseUrl() + "/repos/o/r/contents/loop.txt"));
+        }
+        assertThatThrownBy(() -> gh.fileContent(T, "o/r", "loop.txt"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too many redirects");
+        assertThat(stub.requests()).hasSize(4);
+    }
 }

@@ -37,7 +37,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     private final String baseUrl;
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
     public HttpGitHubGateway() {
@@ -312,13 +312,15 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     private boolean sameHost(String url) {
-        URI base = URI.create(baseUrl);
-        URI next;
         try {
-            next = URI.create(url);
+            return sameOrigin(URI.create(url));
         } catch (IllegalArgumentException e) {
             return false;
         }
+    }
+
+    private boolean sameOrigin(URI next) {
+        URI base = URI.create(baseUrl);
         return base.getScheme().equalsIgnoreCase(next.getScheme() == null ? "" : next.getScheme())
                 && base.getHost().equalsIgnoreCase(next.getHost() == null ? "" : next.getHost())
                 && effectivePort(base) == effectivePort(next);
@@ -341,14 +343,50 @@ public class HttpGitHubGateway implements GitHubGateway {
         return exchange(token, method, URI.create(baseUrl + path), body, accept);
     }
 
+    private static final int MAX_REDIRECTS = 3;
+
     private HttpResponse<String> exchange(String token, String method, URI uri, Object body, String accept) {
+        URI current = uri;
+        boolean sendAuth = true;
+        for (int hop = 0; ; hop++) {
+            HttpResponse<String> r = exchangeOnce(sendAuth ? token : null, method, current, body, accept);
+            int status = r.statusCode();
+            if (status != 301 && status != 302 && status != 307 && status != 308) {
+                return r;
+            }
+            String location = r.headers().firstValue("Location").orElse(null);
+            if (location == null) {
+                return r;
+            }
+            if (hop >= MAX_REDIRECTS) {
+                throw new IllegalStateException("too many redirects");
+            }
+            URI next;
+            try {
+                next = current.resolve(location);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalStateException("invalid redirect location");
+            }
+            if ("https".equalsIgnoreCase(current.getScheme()) && !"https".equalsIgnoreCase(next.getScheme())) {
+                throw new IllegalStateException("refusing to follow redirect to insecure URL");
+            }
+            if (!sameOrigin(next)) {
+                sendAuth = false;
+            }
+            current = next;
+        }
+    }
+
+    private HttpResponse<String> exchangeOnce(String token, String method, URI uri, Object body, String accept) {
         try {
             HttpRequest.Builder b = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(30))
-                    .header("Authorization", "Bearer " + token)
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .header("User-Agent", "wisp")
                     .header("Accept", accept == null ? "application/vnd.github+json" : accept);
+            if (token != null) {
+                b.header("Authorization", "Bearer " + token);
+            }
             if (body != null) {
                 b.header("Content-Type", "application/json");
                 b.method(method, HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
