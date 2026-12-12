@@ -17,22 +17,31 @@ public record Marker(MarkerType type, Map<String, String> attrs) {
         Objects.requireNonNull(type, "type");
         Map<String, String> copy = new LinkedHashMap<>();
         if (attrs != null) {
-            attrs.forEach((k, v) -> {
-                requireValid("key", k, true);
-                requireValid("value", v, false);
-                copy.put(k, v);
-            });
+            int index = 0;
+            for (Map.Entry<String, String> e : attrs.entrySet()) {
+                index++;
+                requireValid("key", e.getKey(), index, true);
+                requireValid("value", e.getValue(), index, false);
+                copy.put(e.getKey(), e.getValue());
+            }
         }
         attrs = Map.copyOf(copy);
     }
 
-    private static void requireValid(String what, String s, boolean isKey) {
+    /** Messages name the problem and the attribute position only, never the rejected text. */
+    private static void requireValid(String what, String s, int index, boolean isKey) {
+        String where = "Marker attribute " + what + " #" + index;
         if (s == null || s.isEmpty()) {
-            throw new IllegalArgumentException("Marker attribute " + what + " must not be empty");
+            throw new IllegalArgumentException(where + " is empty");
         }
-        if (WHITESPACE.matcher(s).find() || s.contains("--") || (isKey && s.contains("="))) {
-            throw new IllegalArgumentException(
-                    "Marker attribute " + what + " contains a forbidden character sequence: " + s);
+        if (WHITESPACE.matcher(s).find()) {
+            throw new IllegalArgumentException(where + " contains whitespace");
+        }
+        if (s.contains("--")) {
+            throw new IllegalArgumentException(where + " contains '--'");
+        }
+        if (isKey && s.contains("=")) {
+            throw new IllegalArgumentException(where + " contains '='");
         }
     }
 }

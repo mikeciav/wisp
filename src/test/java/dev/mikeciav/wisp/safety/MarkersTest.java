@@ -87,4 +87,15 @@ class MarkersTest {
     void parseOfInvalidAttributeLineIsEmptyNotAnException() {
         assertThat(Markers.parse("<!-- wisp:reply a=b--c -->")).isEmpty();
     }
+
+    @Test
+    void validationMessagesDoNotEchoRejectedText() {
+        assertThatThrownBy(() -> new Marker(MarkerType.REPLY, Map.of("k", "ghp_secret value")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Marker attribute value #1 contains whitespace");
+        assertThatThrownBy(() -> new Marker(MarkerType.REPLY, Map.of("ghp_sec--ret", "v")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageNotContaining("ghp_sec")
+                .hasMessageContaining("key #1");
+    }
 }
