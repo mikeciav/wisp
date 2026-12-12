@@ -1,0 +1,6 @@
+spring:
+  application:
+    name: wisp
+  temporal:
+    connection:
+      target: temporal:7233

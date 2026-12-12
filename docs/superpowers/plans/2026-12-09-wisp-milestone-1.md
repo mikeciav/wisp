@@ -6,14 +6,21 @@
 
 **Architecture:** One Spring Boot app (one module, one deployable) with two Temporal workers in the same process: `wisp` (workflows plus GitHub/git/notify/usage activities) and `wisp-agent` (setup, agent run and summary only, capped at 2 concurrent). A Temporal Schedule starts `PollWorkflow` every 2 minutes, and that workflow starts one `IssueWorkflow` per eligible issue. The agent only edits files and runs commands. Every outward action is a Java activity method.
 
-**Tech Stack:** Java 25 (Gradle toolchain), Gradle 9 (Kotlin DSL), Spring Boot 3.5.x, `io.temporal:temporal-spring-boot-starter` plus `temporal-testing`, Jackson, SnakeYAML, JUnit 5, AssertJ, Mockito, OkHttp `mockwebserver3`, the `git` CLI, the `claude` CLI pinned at 2.1.341, ntfy, and Docker Compose.
+**Tech Stack:** Java 25, Maven (wrapper), Spring Boot 3.5.16, `io.temporal:temporal-spring-boot-starter` 1.42.0, and Jackson 2 and SnakeYAML (both already on the classpath). Tests use JUnit 5, AssertJ and Mockito (via `spring-boot-starter-test`) plus Temporal's testing module, and the JDK's `HttpServer` stands in for HTTP APIs. Also the `git` CLI, the `claude` CLI pinned at 2.1.341, ntfy, and Docker Compose.
 
 **Spec:** `docs/superpowers/specs/2026-12-09-wisp-design.md`. Read it first. This plan covers its milestone 1 only. Milestones 2 and 3 (the review loop, containers and secret providers) get their own plans.
 
 ## Global Constraints
 
 - Package root: `dev.mikeciav.wisp`. Source root: `src/main/java/dev/mikeciav/wisp/`. Tests: `src/test/java/dev/mikeciav/wisp/`.
-- Java 25 via a Gradle toolchain (the local JDK is 17, so use the foojay resolver plugin to provision 25).
+- Java 25. On Mike's Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
+- **Dependencies (Mike's rule): only what this milestone needs, reuse before adding, and no version mismatches.**
+  - The parent is `spring-boot-starter-parent` **3.5.16**, so Boot's BOM manages every shared version. That means one Jackson (2.x as managed by Boot 3.5.16, currently 2.21.4), one JUnit, one Mockito.
+  - Spring Boot 4.x is out: the Temporal starter supports only Boot 2.7/3.x, and Boot 4 moves to Jackson 3, while the Temporal SDK uses Jackson 2.
+  - The only declared dependencies in M1 are `spring-boot-starter`, `io.temporal:temporal-spring-boot-starter:1.42.0`, `spring-boot-starter-test` (test) and `io.temporal:temporal-testing` (test, version from `temporal-bom` 1.42.0 imported in `dependencyManagement`).
+  - Nothing else gets added without updating this list. HTTP uses `java.net.http.HttpClient`. JSON uses the Jackson that's already present. YAML uses SnakeYAML from `spring-boot-starter`. HTTP stubs in tests use `com.sun.net.httpserver.HttpServer`. No web starter, no Lombok, no extra HTTP or JSON libraries.
+  - Known transitive weight: the Temporal starter declares `temporal-testing` (and its test server) at compile scope, but our pom keeps it test-only because our explicit test-scoped declaration wins, so only OpenTracing comes along in compile scope. Leave it - excluding them risks breaking the starter's auto-configuration - but don't add anything on top.
+  - After Task 1, run `./mvnw dependency:tree` and check there's a single version of `jackson-databind`, `guava` and `micrometer-core`.
 - All git work goes through the `git` CLI. **No JGit.** Never assume 40-character object IDs. Repos may be SHA-256, and test repos are created with `--object-format=sha256`.
 - The agent never commits, pushes, or calls GitHub. Only Java activities do.
 - No GitHub token ever appears in a process's argv or in the agent's environment. Pass git auth through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` env vars of the git process only.
@@ -41,7 +48,7 @@
 ## File Structure
 
 ```
-build.gradle.kts, settings.gradle.kts, gradle/wrapper/…, .gitignore
+pom.xml, mvnw, .mvn/wrapper/…, .gitignore
 Dockerfile, compose.yaml, config/application-example.yml, docs/running.md
 src/main/java/dev/mikeciav/wisp/
   WispApplication.java
@@ -73,22 +80,25 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 ### Task 1: Project skeleton
 
 **Files:**
-- Create: `settings.gradle.kts`, `build.gradle.kts`, the Gradle wrapper, `.gitignore`, `src/main/java/dev/mikeciav/wisp/WispApplication.java`, `src/main/resources/application.yml`
+- Create: `pom.xml`, the Maven wrapper (`mvnw`, `.mvn/`), `.gitignore`, `src/main/java/dev/mikeciav/wisp/WispApplication.java`, `src/main/resources/application.yml`
 - Test: `src/test/java/dev/mikeciav/wisp/WispApplicationTest.java`
 
 **Interfaces:**
-- Produces: a buildable project. `./gradlew test` is the command every later task uses.
+- Produces: a buildable project. `./mvnw test` is the command every later task uses (with `JAVA_HOME` pointing at JDK 25).
 
-- [ ] **Step 1:** Create the branch `m1-happy-path`. Generate the wrapper with `gradle wrapper --gradle-version 9.2.1` (or the latest 9.x). In `settings.gradle.kts`, apply `org.gradle.toolchains.foojay-resolver-convention`. In `build.gradle.kts`:
-  - set `java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }`;
-  - add Spring Boot 3.5.x (latest patch) and the latest `io.temporal:temporal-spring-boot-starter`;
-  - add test deps `io.temporal:temporal-testing`, `spring-boot-starter-test` and `com.squareup.okhttp3:mockwebserver3-junit5`.
+- [ ] **Step 1:** Create the branch `m1-happy-path` from `main`. Generate the wrapper with `mvn -N wrapper:wrapper`. Then write `pom.xml`:
+  - parent `org.springframework.boot:spring-boot-starter-parent:3.5.16`
+  - `groupId` `dev.mikeciav`, `artifactId` `wisp`
+  - `<java.version>25</java.version>`
+  - `temporal-bom` 1.42.0 imported in `dependencyManagement`
+  - exactly the four dependencies in Global Constraints
+  - `spring-boot-maven-plugin` and `maven-enforcer-plugin` (`requireJavaVersion [25,)`)
 
-  Use a version catalog or inline versions, whichever you prefer. Ignore `build/`, `.gradle/` and `*.env`.
-- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Temporal workers are not started in tests until Task 15, so the starter must not auto-start workers: set `spring.temporal.start-workers: false` (or the starter's equivalent) in `application.yml`.
+  Ignore `target/` and `*.env`. Then run `./mvnw dependency:tree`. Expected: one version each of `jackson-databind`, `guava` and `micrometer-core`.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 15, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
 - [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
-- [ ] **Step 4:** Run `./gradlew test`. Expected: PASS, with the toolchain reporting Java 25.
-- [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Gradle + Spring Boot + Temporal skeleton"`.
+- [ ] **Step 4:** Run `./mvnw test`. Expected: PASS (the enforcer passes on Java 25).
+- [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Maven + Spring Boot + Temporal skeleton"`.
 
 ---
 
@@ -112,7 +122,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `List<String> accountNames()`
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
-    - `Set<String> allSecretValues()`, which returns every account's tokens
+    - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
   - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it from an `ApplicationRunner` with `System.getenv()`.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
@@ -124,7 +134,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `StartupGuardTest.refusesRepoInTwoAccounts`: throws with a message naming the repo.
   - `StartupGuardTest.refusesMissingTokenFile`: throws, naming the account.
   - `StartupGuardTest.acceptsValidConfig`: doesn't throw.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: account config, registry and startup guard`.
 
 ---
@@ -160,7 +170,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `Markers.withMarker(Marker, String text)` returns the marker line + `\n` + text
   - `Markers.parse(String body)` returns `Optional<Marker>`, read from the first line only
   - `SecretScanner(Map<String,String> namedValues)` with `List<String> leakedNames(String text)`. Values shorter than 8 characters are ignored.
-  - `SecretLeak`, a static factory `ApplicationFailure of(List<String> names)` that is non-retryable, with type `"SecretLeak"`.
+  - `SecretLeak`, a static factory `ApplicationFailure of(List<String> names)` that is non-retryable, with type `"SecretLeak"`; the names are also carried as the failure's details (`List<String>`).
 
 - [ ] **Step 1:** Implement. Marker attribute values never contain spaces, so the format is `key=value` separated by single spaces.
 - [ ] **Step 2: Write the tests.**
@@ -173,7 +183,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `SecretScannerTest.shortValuesIgnored`
   - `UsageSnapshotTest.onlySevenDayOverResumesAtSevenDayReset`: 5h `0.5` and 7d `0.93` with a threshold of `0.9` gives the 7d `resetsAt`.
   - `UsageSnapshotTest.rejectedIsOverRegardless`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS. If `Instant` fails the round trip, register `JavaTimeModule` on the data converter's `ObjectMapper` in a `DataConverter` bean, and use the same converter in the test.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS. If `Instant` fails the round trip, register `JavaTimeModule` on the data converter's `ObjectMapper` in a `DataConverter` bean, and use the same converter in the test.
 - [ ] **Step 4: Commit** with `feat: domain model, comment markers, secret scanner`.
 
 ---
@@ -193,7 +203,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `secretsNeedM3`: the spec's full example gives `needsMilestone3 = true`.
   - `emptyFileIsValid`: `""` gives `setup = null` and `false`.
   - `malformedThrows`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: parse .wisp.yml`.
 
 ---
@@ -202,7 +212,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 11 reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -221,7 +231,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 - Base URL is a constructor parameter (default `https://api.github.com`). Send headers `Authorization: Bearer <token>`, `X-GitHub-Api-Version: 2022-11-28` and `User-Agent: wisp`. A non-2xx response throws `GitHubException(int status, String body)`.
 
 - [ ] **Step 1:** Implement with `java.net.http.HttpClient` and Jackson.
-- [ ] **Step 2: Write the failing tests** against `MockWebServer`. Assert both the recorded request (method, path, query, the auth header) and the parsed result:
+- [ ] **Step 2: Write the tests** against `StubHttpServer`. Assert both the recorded request (method, path, query, the auth header) and the parsed result:
   - `labelSearchSkipsPullRequestsAndPaginates`: two pages, linked by a `Link: <…page=2>; rel="next"` header. One item has `pull_request`, and the result excludes it.
   - `blockedByMapsStateReason`: a closed blocker with `not_planned` gives `Blocker(…, false, "not_planned")`.
   - `writeAccessTrueForAdminAndWrite_falseForReadAnd404`
@@ -229,7 +239,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `removeLabel404Ignored` and `ensureLabelAlreadyExistsIgnored`
   - `openPullRequestReturnsNumber`, asserting the JSON body has `head`, `base`, `title` and `body`
   - `graphqlErrorsThrow`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: GitHub REST gateway`.
 
 ---
@@ -250,12 +260,12 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `void setProjectStatus(String token, ProjectMeta, String itemId, String statusName)`: runs the `updateProjectV2ItemFieldValue` mutation with `singleSelectOptionId`. An unknown status name throws `IllegalArgumentException` naming it.
 
 - [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the failing tests** (MockWebServer with canned GraphQL responses):
+- [ ] **Step 2: Write the tests** (`StubHttpServer` with canned GraphQL responses):
   - `projectIssuesFilterByStatusSkipDraftsAndPaginate`: two pages (`pageInfo.hasNextPage`). They contain one draft, one closed issue, one issue in "Ready for Claude" and one in "In progress", and the result is exactly the ready one.
   - `projectMetaMapsOptions`
   - `setStatusSendsOptionId`: asserts the mutation's variables contain the option ID for "In review".
   - `setStatusUnknownNameThrows`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: GitHub Projects v2 gateway`.
 
 ---
@@ -285,7 +295,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - if `refs/heads/wisp/issue-<n>` exists in the mirror, adds a worktree on it (`continuedExistingBranch = true`), otherwise runs `git worktree add -b wisp/issue-<n> <path> <default>`;
   - then `chgrp -R`/`chmod -R g+rwX` the worktree to group `agent` when `wisp.agent.sandbox` is `setpriv` (a no-op with `none`).
 - `commitAll` runs `git add -A`. It returns false if `git diff --cached --quiet` reports nothing to commit, otherwise it commits with `-c user.name=Wisp -c user.email=wisp@localhost` (the GitHub author is still the pusher's account).
-- `push` scans `git diff <base>...HEAD` plus every commit message (`git log <base>..HEAD --format=%B`) with the `SecretScanner`. On a leak it throws `SecretLeak.of(names)`. Otherwise it runs `git push origin wisp/issue-<n>` with `authEnv`. A plain push, never `--force`.
+- `push` scans `git diff <base>...HEAD` plus every commit message (`git log <base>..HEAD --format=%B`) with the `SecretScanner`. On a leak it throws `SecretLeak.of(names)` (the names are also carried as the failure's details, a `List<String>`). Otherwise it runs `git push origin wisp/issue-<n>` with `authEnv`. A plain push, never `--force`.
 
 - [ ] **Step 1:** Implement.
 - [ ] **Step 2: Write the tests.** Use real git in `@TempDir`. A helper creates a bare "GitHub" repo with `git init --bare --object-format=sha256 -b main`, plus one commit on `main` (pushed from a scratch clone).
@@ -296,7 +306,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `pushSendsBranchToRemote`: `git ls-remote` on the bare repo shows `refs/heads/wisp/issue-7`.
   - `pushBlocksDiffContainingToken`: write the account's token value into a file, `commitAll`, then `push` throws `ApplicationFailure` with type `SecretLeak`, and the remote has no branch.
   - `authEnvNeverInArgs`: unit-test `authEnv("tok")`. The values contain base64 of `x-access-token:tok`, and `GitCli` never places them in args. Assert on the args list that `GitCli` builds for push.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: git workspace, commit and guarded push`.
 
 ---
@@ -328,7 +338,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `gateOpenWithNoData`
   - `gateClosedUntilResetWhenOver`
   - `gateOpenAfterResetPassed`, using an injected `Clock`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: parse Claude stream-json and track usage`.
 
 ---
@@ -375,7 +385,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `summarizeFallsBackToStreamLog`: the `claude --resume` fake exits 1, and the result lists a touched file from the stream log.
 
   Run activity tests through `TestActivityEnvironment` so heartbeats work.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: sandboxed Claude runner with usage pause`.
 
 ---
@@ -413,7 +423,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `List<IssueRef> openBlockers(IssueRef issue, String account)`
     - `RepoConfig readRepoConfig(IssueRef issue, String account)`: returns null if `.wisp.yml` is missing.
     - `IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary)`: keeps a comment iff `hasWriteAccess(author)`, cached per `(repo, login)` for 24h in memory. The body is always kept. `notPlannedBlockers` = closed blockers with `not_planned`.
-    - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting.
+    - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting (the names are also carried as the failure's details, a `List<String>`).
     - `int openPullRequest(IssueRef issue, String account, Workspace ws, String title, String summary)`: the body is `summary + "\n\nCloses #" + n`. It scans the title and body first.
 - `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
 
@@ -433,7 +443,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `loadIssueContextDropsNonCollaboratorComments`
   - `postCommentWithTokenThrowsSecretLeakAndPostsNothing` (Review Focus 5)
   - `openPullRequestAppendsClosesLine`
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: GitHub activities and prompt builder`.
 
 ---
@@ -448,8 +458,8 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 - Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
 
 - [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the failing tests** with MockWebServer: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 2: Write the tests** with `StubHttpServer`: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: ntfy notifications`.
 
 ---
@@ -498,7 +508,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `m3ConfigHandsBack`
   - `secretLeakOnPrHandsBackGenerically`: `openPullRequest` throws `SecretLeak`. The posted text contains the secret name and not the summary (Review Focus 5).
   - `usageGateSleepsBeforeRun`: the gate returns now + 3h. Assert `runAgent` is called only after the test env time passes 3h.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: IssueWorkflow claim/run/PR/hand-back`.
 
 ---
@@ -534,7 +544,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `humanTookOverEndsWithoutTouchingGitHub`: `stillPaused` gives false. Result `HUMAN_TOOK_OVER`, with no `setStatus`/`postComment` after the sleep.
   - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
-- [ ] **Step 3:** Run `./gradlew test --tests '*IssueWorkflow*'`. Expected: PASS (the Task 12 tests still pass).
+- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 12 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
 
 ---
@@ -566,7 +576,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `PollWorkflowTest.oneFailingCandidateDoesNotStopOthers`
   - `PollActivitiesImplTest.alreadyRunningIsSwallowed`: start the workflow twice in a `TestWorkflowEnvironment` with a stub `IssueWorkflow` that blocks on `Workflow.await`. The second call returns normally, and there's one execution (Review Focus 2).
   - `PollActivitiesImplTest.closedRunCanBeStartedAgain`: after the first completes, a second start creates a new run under the same ID.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: PASS.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: PollWorkflow and workflow starter`.
 
 ---
@@ -592,7 +602,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 - [ ] **Step 2: Write the tests.**
   - `TemporalWorkersTest.agentQueueCappedAtConfiguredMax`: `agentWorkerOptions(2).getMaxConcurrentActivityExecutionSize() == 2`.
   - `ScheduleBootstrapTest.createsThenUpdatesSchedule`: a mocked `ScheduleClient`. On the first run `getHandle().describe()` throws `ScheduleNotFoundException`, so `createSchedule` is called with the skip policy and a 2m interval. On the second run it exists, so `update` is called.
-- [ ] **Step 3:** Run `./gradlew test`. Expected: the whole suite PASSES.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: the whole suite PASSES.
 - [ ] **Step 4: Commit** with `feat: two-queue workers and poll schedule`.
 
 ---
@@ -603,10 +613,10 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 - Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
 
 **Interfaces:**
-- Consumes: the built jar (`./gradlew bootJar`)
+- Consumes: the built jar (`./mvnw package`)
 - Produces: `docker compose up -d` on the NUC runs `temporal`, `wisp` and `ntfy`.
 
-- [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Gradle/JDK 25 build stage, then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
+- [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Maven/JDK 25 build stage (`eclipse-temurin:25-jdk` running `./mvnw -B package -DskipTests`), then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
   - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
   - Create the user and group `agent` with no login shell. Wisp runs as root.
   - Set `ENV wisp.agent.sandbox=setpriv`.
