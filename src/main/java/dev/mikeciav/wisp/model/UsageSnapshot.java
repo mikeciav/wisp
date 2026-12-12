@@ -1,5 +1,6 @@
 package dev.mikeciav.wisp.model;
 
+import java.time.Duration;
 import java.time.Instant;
 
 public record UsageSnapshot(
@@ -14,7 +15,10 @@ public record UsageSnapshot(
         return rejected || fiveHour >= threshold || sevenDay >= threshold;
     }
 
-    /** Latest reset among windows over the threshold (both windows if rejected); null if none apply. */
+    /**
+     * Latest reset among windows over the threshold (both windows if rejected). When over the threshold but no
+     * reset time is known, falls back to {@code observedAt + 30m}. Null only when not over the threshold.
+     */
     public Instant resumeAt(double threshold) {
         Instant latest = null;
         if (rejected || fiveHour >= threshold) {
@@ -22,6 +26,9 @@ public record UsageSnapshot(
         }
         if (rejected || sevenDay >= threshold) {
             latest = later(latest, sevenDayResetsAt);
+        }
+        if (latest == null && over(threshold)) {
+            latest = observedAt.plus(Duration.ofMinutes(30));
         }
         return latest;
     }

@@ -47,6 +47,10 @@ public final class Markers {
                 attrs.put(pair.substring(0, eq), pair.substring(eq + 1));
             }
         }
-        return Optional.of(new Marker(type, attrs));
+        try {
+            return Optional.of(new Marker(type, attrs));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty(); // untrusted text with an invalid attribute is not one of our markers
+        }
     }
 }

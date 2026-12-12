@@ -11,6 +11,6 @@ public final class SecretLeak {
 
     public static ApplicationFailure of(List<String> names) {
         return ApplicationFailure.newNonRetryableFailure(
-                "Secret value(s) found in output: " + String.join(", ", names), TYPE);
+                "Secret value(s) found in output: " + String.join(", ", names), TYPE, List.copyOf(names));
     }
 }

@@ -47,4 +47,28 @@ class PayloadRoundTripTest {
         roundTrip(new Marker(MarkerType.PAUSED, Map.of("until", "x")));
         roundTrip(IssueResult.PR_OPENED);
     }
+
+    @Test
+    void candidateSignalsAreCanonicalAndUnmodifiable() {
+        IssueRef ref = new IssueRef("o", "r", 7);
+        var both = new Candidate(ref, "mike", Set.of(TriggerSignal.LABEL, TriggerSignal.PROJECT));
+        assertThat(both.signals()).containsExactly(TriggerSignal.PROJECT, TriggerSignal.LABEL);
+        assertThat(new Candidate(ref, "mike", null).signals()).isEmpty();
+        roundTrip(new Candidate(ref, "mike", Set.of()));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> both.signals().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void listFieldsAreCopiedAndNullBecomesEmpty() {
+        IssueRef ref = new IssueRef("o", "r", 7);
+        var ctx = new IssueContext(ref, "t", "b", null, null, null);
+        assertThat(ctx.trustedComments()).isEmpty();
+        assertThat(ctx.notPlannedBlockers()).isEmpty();
+        var src = new java.util.ArrayList<>(List.of(ref));
+        var el = new Eligibility(Eligibility.Kind.BLOCKED, src, 1);
+        src.clear();
+        assertThat(el.openBlockers()).containsExactly(ref);
+        assertThat(new Eligibility(Eligibility.Kind.ELIGIBLE, null, 0).openBlockers()).isEmpty();
+    }
 }

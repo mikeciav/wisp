@@ -9,4 +9,10 @@ public record IssueContext(
         String body,
         List<IssueComment> trustedComments,
         List<Blocker> notPlannedBlockers,
-        String pauseSummary) {}
+        String pauseSummary) {
+
+    public IssueContext {
+        trustedComments = trustedComments == null ? List.of() : List.copyOf(trustedComments);
+        notPlannedBlockers = notPlannedBlockers == null ? List.of() : List.copyOf(notPlannedBlockers);
+    }
+}

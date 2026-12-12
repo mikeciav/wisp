@@ -1,5 +1,6 @@
 package dev.mikeciav.wisp.safety;
 
+import dev.mikeciav.wisp.config.AccountRegistry;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -8,7 +9,7 @@ import java.util.Map;
 /** Finds known secret values in text. Reports names only, never values. */
 public final class SecretScanner {
 
-    static final int MIN_LENGTH = 8;
+    static final int MIN_LENGTH = AccountRegistry.MIN_SECRET_LENGTH;
 
     private final Map<String, String> namedValues;
 
