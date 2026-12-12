@@ -15,11 +15,11 @@
 - Package root: `dev.mikeciav.wisp`. Source root: `src/main/java/dev/mikeciav/wisp/`. Tests: `src/test/java/dev/mikeciav/wisp/`.
 - Java 25. On Mike's Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
 - **Dependencies (Mike's rule): only what this milestone needs, reuse before adding, and no version mismatches.**
-  - The parent is `spring-boot-starter-parent` **3.5.16**, so Boot's BOM manages every shared version. That means one Jackson (2.19.x), one JUnit, one Mockito.
+  - The parent is `spring-boot-starter-parent` **3.5.16**, so Boot's BOM manages every shared version. That means one Jackson (2.x as managed by Boot 3.5.16, currently 2.21.4), one JUnit, one Mockito.
   - Spring Boot 4.x is out: the Temporal starter supports only Boot 2.7/3.x, and Boot 4 moves to Jackson 3, while the Temporal SDK uses Jackson 2.
   - The only declared dependencies in M1 are `spring-boot-starter`, `io.temporal:temporal-spring-boot-starter:1.42.0`, `spring-boot-starter-test` (test) and `io.temporal:temporal-testing` (test, version from `temporal-bom` 1.42.0 imported in `dependencyManagement`).
   - Nothing else gets added without updating this list. HTTP uses `java.net.http.HttpClient`. JSON uses the Jackson that's already present. YAML uses SnakeYAML from `spring-boot-starter`. HTTP stubs in tests use `com.sun.net.httpserver.HttpServer`. No web starter, no Lombok, no extra HTTP or JSON libraries.
-  - Known transitive weight: the Temporal starter itself pulls `temporal-testing` (and its test server) and OpenTracing into compile scope. Leave it - excluding them risks breaking the starter's auto-configuration - but don't add anything on top.
+  - Known transitive weight: the Temporal starter declares `temporal-testing` (and its test server) at compile scope, but our pom keeps it test-only because our explicit test-scoped declaration wins, so only OpenTracing comes along in compile scope. Leave it - excluding them risks breaking the starter's auto-configuration - but don't add anything on top.
   - After Task 1, run `./mvnw dependency:tree` and check there's a single version of `jackson-databind`, `guava` and `micrometer-core`.
 - All git work goes through the `git` CLI. **No JGit.** Never assume 40-character object IDs. Repos may be SHA-256, and test repos are created with `--object-format=sha256`.
 - The agent never commits, pushes, or calls GitHub. Only Java activities do.
@@ -122,7 +122,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `List<String> accountNames()`
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
-    - `Set<String> allSecretValues()`, which returns every account's tokens
+    - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
   - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it from an `ApplicationRunner` with `System.getenv()`.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
@@ -170,7 +170,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `Markers.withMarker(Marker, String text)` returns the marker line + `\n` + text
   - `Markers.parse(String body)` returns `Optional<Marker>`, read from the first line only
   - `SecretScanner(Map<String,String> namedValues)` with `List<String> leakedNames(String text)`. Values shorter than 8 characters are ignored.
-  - `SecretLeak`, a static factory `ApplicationFailure of(List<String> names)` that is non-retryable, with type `"SecretLeak"`.
+  - `SecretLeak`, a static factory `ApplicationFailure of(List<String> names)` that is non-retryable, with type `"SecretLeak"`; the names are also carried as the failure's details (`List<String>`).
 
 - [ ] **Step 1:** Implement. Marker attribute values never contain spaces, so the format is `key=value` separated by single spaces.
 - [ ] **Step 2: Write the tests.**
@@ -295,7 +295,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - if `refs/heads/wisp/issue-<n>` exists in the mirror, adds a worktree on it (`continuedExistingBranch = true`), otherwise runs `git worktree add -b wisp/issue-<n> <path> <default>`;
   - then `chgrp -R`/`chmod -R g+rwX` the worktree to group `agent` when `wisp.agent.sandbox` is `setpriv` (a no-op with `none`).
 - `commitAll` runs `git add -A`. It returns false if `git diff --cached --quiet` reports nothing to commit, otherwise it commits with `-c user.name=Wisp -c user.email=wisp@localhost` (the GitHub author is still the pusher's account).
-- `push` scans `git diff <base>...HEAD` plus every commit message (`git log <base>..HEAD --format=%B`) with the `SecretScanner`. On a leak it throws `SecretLeak.of(names)`. Otherwise it runs `git push origin wisp/issue-<n>` with `authEnv`. A plain push, never `--force`.
+- `push` scans `git diff <base>...HEAD` plus every commit message (`git log <base>..HEAD --format=%B`) with the `SecretScanner`. On a leak it throws `SecretLeak.of(names)` (the names are also carried as the failure's details, a `List<String>`). Otherwise it runs `git push origin wisp/issue-<n>` with `authEnv`. A plain push, never `--force`.
 
 - [ ] **Step 1:** Implement.
 - [ ] **Step 2: Write the tests.** Use real git in `@TempDir`. A helper creates a bare "GitHub" repo with `git init --bare --object-format=sha256 -b main`, plus one commit on `main` (pushed from a scratch clone).
@@ -423,7 +423,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `List<IssueRef> openBlockers(IssueRef issue, String account)`
     - `RepoConfig readRepoConfig(IssueRef issue, String account)`: returns null if `.wisp.yml` is missing.
     - `IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary)`: keeps a comment iff `hasWriteAccess(author)`, cached per `(repo, login)` for 24h in memory. The body is always kept. `notPlannedBlockers` = closed blockers with `not_planned`.
-    - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting.
+    - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting (the names are also carried as the failure's details, a `List<String>`).
     - `int openPullRequest(IssueRef issue, String account, Workspace ws, String title, String summary)`: the body is `summary + "\n\nCloses #" + n`. It scans the title and body first.
 - `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
 
