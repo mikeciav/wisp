@@ -83,12 +83,12 @@ class WispPropertiesTest {
                 .load("example", new FileSystemResource("config/application-example.yml"));
         Binder binder = new Binder(ConfigurationPropertySources.from(sources));
         WispProperties w = binder.bind("wisp", Bindable.of(WispProperties.class)).get();
-        assertThat(w.accounts().keySet()).containsExactly("mike", "wife");
+        assertThat(w.accounts().keySet()).containsExactly("mike", "stacey");
         AccountProperties mike = w.accounts().get("mike");
         assertThat(mike.repos()).containsExactly("mikeciav/wisp");
         assertThat(mike.project().number()).isEqualTo(1);
         assertThat(mike.project().nameFor(WorkStatus.IN_REVIEW)).isEqualTo("In review");
-        assertThat(w.accounts().get("wife").repos()).containsExactly("some-org/team-app");
-        assertThat(w.accounts().get("wife").project()).isNull();
+        assertThat(w.accounts().get("stacey").repos()).containsExactly("some-org/team-app");
+        assertThat(w.accounts().get("stacey").project()).isNull();
     }
 }

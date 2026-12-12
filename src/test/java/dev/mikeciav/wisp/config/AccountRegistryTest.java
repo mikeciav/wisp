@@ -22,19 +22,19 @@ class AccountRegistryTest {
     private AccountRegistry registry() {
         Map<String, AccountProperties> accounts = Map.of(
                 "mike", account(dir.resolve("g"), dir.resolve("c"), "mikeciav/wisp"),
-                "wife", account(dir.resolve("g"), dir.resolve("c"), "some-org/team-app"));
+                "stacey", account(dir.resolve("g"), dir.resolve("c"), "some-org/team-app"));
         return new AccountRegistry(new WispProperties(null, accounts, null, null, null, null));
     }
 
     @Test
     void mapsRepoToItsAccount() {
-        assertThat(registry().accountFor("some-org/team-app")).isEqualTo("wife");
+        assertThat(registry().accountFor("some-org/team-app")).isEqualTo("stacey");
         assertThat(registry().accountFor("mikeciav/wisp")).isEqualTo("mike");
     }
 
     @Test
     void repoLookupIsCaseInsensitive() {
-        assertThat(registry().accountFor("Some-Org/Team-App")).isEqualTo("wife");
+        assertThat(registry().accountFor("Some-Org/Team-App")).isEqualTo("stacey");
     }
 
     @Test
@@ -57,7 +57,7 @@ class AccountRegistryTest {
         assertThat(registry.claudeToken("mike")).isEqualTo("sk-claude");
         assertThat(registry.namedSecretValues())
                 .containsEntry("mike github token", "ghp_abc")
-                .containsEntry("wife claude token", "sk-claude")
+                .containsEntry("stacey claude token", "sk-claude")
                 .hasSize(4);
     }
 }

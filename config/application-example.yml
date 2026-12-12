@@ -17,10 +17,10 @@ wisp:
           in-review: "In review"
           needs-human: "Needs human"
           done: "Done"
-    wife:
-      github-token-file: /run/secrets/wife_github_pat
-      claude-token-file: /run/secrets/wife_claude_token
-      ntfy-topic: wisp-wife
+    stacey:
+      github-token-file: /run/secrets/stacey_github_pat
+      claude-token-file: /run/secrets/stacey_claude_token
+      ntfy-topic: wisp-stacey
       repos:
         - some-org/team-app
   agent:
