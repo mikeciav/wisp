@@ -24,6 +24,13 @@
   <dependencyManagement>
     <dependencies>
       <dependency>
+        <groupId>com.google.protobuf</groupId>
+        <artifactId>protobuf-bom</artifactId>
+        <version>3.25.9</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
         <groupId>io.temporal</groupId>
         <artifactId>temporal-bom</artifactId>
         <version>${temporal.version}</version>
@@ -41,7 +48,6 @@
     <dependency>
       <groupId>io.temporal</groupId>
       <artifactId>temporal-spring-boot-starter</artifactId>
-      <version>${temporal.version}</version>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
