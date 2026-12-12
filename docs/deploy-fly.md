@@ -22,8 +22,10 @@ Then deploy it from its own folder:
 
 ```bash
 cd deploy/fly-temporal
-fly deploy -a wisp-ap-temporal   # builds the image and starts the dev server
+fly deploy -a wisp-ap-temporal --ha=false   # one machine only - the volume can't be shared
 ```
+
+Important note: always pass `--ha=false`. By default Fly starts two machines for an app, and Temporal's volume can only attach to one, so a second machine would end up with no database. Wisp itself must be a single machine too, since two copies would both poll and start duplicate work.
 
 Note that Fly's private network is IPv6 only, which is why the image starts the server with `--ip ::`. With the default (IPv4) bind, Wisp would never reach it.
 
@@ -40,13 +42,15 @@ Wisp reads its tokens from files, and `fly.toml` mounts each Fly secret as a fil
 - **`MIKE_GITHUB_PAT`**, a classic personal access token with the `repo` and `project` scopes.
 - **`MIKE_CLAUDE_TOKEN`**, the output of `claude setup-token`.
 
-Set both on the Wisp app:
+Put the two values in a file, say `wisp-secrets.env`, outside the repo, one `NAME=value` per line, then import them on the Wisp app:
 
 ```bash
-fly secrets set -a wisp-ap MIKE_GITHUB_PAT=<your PAT> MIKE_CLAUDE_TOKEN=<your token>
+fly secrets import -a wisp-ap < ~/wisp-secrets.env   # reads NAME=value lines from stdin
 ```
 
-Important note: `fly secrets set` on an app that has no machines yet only stages the values. They show up in the container after the first deploy, so a missing file on the very first boot is expected until then.
+Delete the file afterwards (or pipe from `pbpaste` instead). The best approach is stdin rather than `fly secrets set NAME=value`, since values given on the command line end up in your shell history and in the process list (argv), where other users on the machine can see them.
+
+Note that setting secrets may restart the machine, so don't be surprised if `wisp-ap` redeploys when you import them.
 
 ## 3. Setting up auto-deploy from GitHub Actions
 
@@ -58,7 +62,7 @@ Create the token:
 fly tokens create deploy -a wisp-ap
 ```
 
-Then store the output as a repo secret named `FLY_API_TOKEN` (Settings, then Secrets and variables, then Actions). Don't forget that the temporal app is not part of this workflow - it's deployed by hand, as in step 1.
+Then store the output as a repo secret named `FLY_API_TOKEN` (Settings, then Secrets and variables, then Actions). Don't forget that the Temporal app is not part of this workflow - it's deployed by hand, as in step 1.
 
 ## 4. Turning off Fly's own GitHub auto-deploy
 
@@ -69,10 +73,16 @@ Fly's GitHub integration created `wisp-ap` and may be set to deploy on every pus
 Either push to `main` and let the workflow do it, or run it by hand from the repo root:
 
 ```bash
-fly deploy -a wisp-ap   # builds the image remotely and starts Wisp
+fly deploy -a wisp-ap --ha=false   # builds the image remotely and starts Wisp
 ```
 
 ## Confirming it worked
+
+First check there is exactly one machine:
+
+```bash
+fly machines list -a wisp-ap   # should list a single machine
+```
 
 Read the logs:
 

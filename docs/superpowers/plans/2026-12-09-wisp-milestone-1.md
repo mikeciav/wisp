@@ -300,11 +300,11 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
     - apt-install `git`, `util-linux` (for `setpriv`), `curl` and `ca-certificates`.
     - Install the Claude CLI pinned to **2.1.341** with the native installer, and copy the real binary (`readlink -f`) to `/usr/local/bin/claude`. A build step runs `claude --version`.
     - Create the user `agent` with no login shell. Wisp itself runs as root.
-    - `ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","-jar","/app/wisp.jar"]`.
+    - `ENTRYPOINT ["java","-XX:+UseSerialGC","-XX:MaxRAMPercentage=60","-jar","/app/wisp.jar"]`.
 - **`.dockerignore`:** `target/`, `.git/`, `.superpowers/`, `.idea/`, `*.env`, `docs/`.
 - **`fly.toml` (`wisp-ap`):**
   - `primary_region = "iad"`, with **no** `[http_service]`, because Wisp has no inbound traffic.
-  - `[[vm]]`: `memory = "1gb"`, `cpu_kind = "shared"`, `cpus = 1`.
+  - `[[vm]]`: `memory = "512mb"`, `cpu_kind = "shared"`, `cpus = 1`.
   - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
   - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
 - **`application-fly.yml`:**
@@ -314,7 +314,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - Paths stay at the defaults (`/srv/wisp/...`).
 - **`deploy/fly-temporal`:**
   - A Debian-slim image with the Temporal CLI installed (`curl -sSf https://temporal.download/cli.sh | sh`). It runs `temporal server start-dev --ip :: --db-filename /data/temporal.db --ui-port 8233 --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Fly's private network is IPv6, so it binds `::`. If `start-dev` rejects `::`, find the flag that listens on IPv6 and note it in the report.
-  - Its `fly.toml`: app `wisp-ap-temporal`, region `iad`, `[mounts] source = "temporal_data"`, `destination = "/data"`, a 1gb VM, and no public services. The UI is reached with `fly proxy 8233 -a wisp-ap-temporal`.
+  - Its `fly.toml`: app `wisp-ap-temporal`, region `iad`, `[mounts] source = "temporal_data"`, `destination = "/data"`, a 512mb VM, and no public services. The UI is reached with `fly proxy 8233 -a wisp-ap-temporal`.
 - **`.github/workflows/deploy.yml`:** it runs on `push` to `main` and on `workflow_dispatch`, with `concurrency: deploy`.
   - Job `test`: `actions/setup-java` (Temurin 25, Maven cache), then `./mvnw -B test`.
   - Job `deploy` (needs `test`): `superfly/flyctl-actions/setup-flyctl`, then `flyctl deploy --remote-only`, with `FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}`.
