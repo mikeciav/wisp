@@ -159,11 +159,75 @@ class GitActivitiesImplTest {
         git.commitAll(ws.path(), "innocent");
 
         assertThatThrownBy(() -> git.push(ws, "mike"))
-                .isInstanceOfSatisfying(ApplicationFailure.class, f -> {
-                    assertThat(f.getType()).isEqualTo("SecretLeak");
-                    assertThat(f.getMessage()).doesNotContain(TOKEN);
-                });
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
         assertThat(remoteRefs()).doesNotContain("wisp/issue-7");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertLeak(ApplicationFailure f) {
+        assertThat(f.getType()).isEqualTo("SecretLeak");
+        assertThat(f.isNonRetryable()).isTrue();
+        assertThat(f.getMessage()).doesNotContain(TOKEN);
+        assertThat((List<String>) f.getDetails().get(List.class)).containsExactly("mike github token");
+    }
+
+    @Test
+    void pushBlocksTokenHiddenByGitattributes() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Path dir = Path.of(ws.path());
+        Files.writeString(dir.resolve(".gitattributes"), "* binary\n");
+        Files.writeString(dir.resolve("hidden.txt"), "key=" + TOKEN + "\n");
+        git.commitAll(ws.path(), "innocent");
+
+        assertThatThrownBy(() -> git.push(ws, "mike"))
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
+        assertThat(remoteRefs()).doesNotContain("wisp/issue-7");
+    }
+
+    @Test
+    void unpushedWorkOfOtherIssueSurvivesPrepare() throws IOException {
+        Workspace a = git.prepareWorkspace(new IssueRef("acme", "app", 7), "mike");
+        Files.writeString(Path.of(a.path()).resolve("a.txt"), "a\n");
+        git.commitAll(a.path(), "work on a");
+        String before = GitCli.run(Path.of(a.path()), Map.of(), "rev-parse", "HEAD").out();
+
+        Workspace b = git.prepareWorkspace(new IssueRef("acme", "app", 8), "mike");
+
+        assertThat(b.continuedExistingBranch()).isFalse();
+        assertThat(GitCli.run(Path.of(a.path()), Map.of(), "rev-parse", "HEAD").out()).isEqualTo(before);
+        assertThat(git.hasCommitsAhead(a)).isTrue();
+        git.push(a, "mike");
+        String pushed = GitCli.run(remote, Map.of(), "rev-parse", "refs/heads/wisp/issue-7").out().strip();
+        assertThat(pushed).isEqualTo(before.strip());
+        assertThat(GitCli.exec(remote, Map.of(), "merge-base", "--is-ancestor", "refs/heads/main", pushed).exit()).isZero();
+    }
+
+    @Test
+    void agentRewrittenDotGitIsIgnored() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Path decoy = tmp.resolve("decoy");
+        Files.createDirectories(decoy);
+        GitCli.run(decoy, Map.of(), "init");
+        Path hook = decoy.resolve(".git/hooks/pre-commit");
+        Path marker = tmp.resolve("hook-ran");
+        Files.writeString(hook, "#!/bin/sh\ntouch " + marker + "\n");
+        hook.toFile().setExecutable(true);
+        Path dir = Path.of(ws.path());
+        Files.writeString(dir.resolve(".git"), "gitdir: " + decoy.resolve(".git") + "\n");
+        Files.writeString(dir.resolve("new.txt"), "new\n");
+
+        assertThat(git.commitAll(ws.path(), "add new")).isTrue();
+
+        assertThat(marker).doesNotExist();
+        assertThat(git.hasCommitsAhead(ws)).isTrue();
+        git.push(ws, "mike");
+        assertThat(remoteRefs()).contains("refs/heads/wisp/issue-7");
+    }
+
+    @Test
+    void rejectsWorkspaceOutsideWorkDir() {
+        assertThatThrownBy(() -> git.commitAll(tmp.resolve("elsewhere").toString(), "x"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -172,7 +236,8 @@ class GitActivitiesImplTest {
         Files.writeString(Path.of(ws.path()).resolve("new.txt"), "new\n");
         git.commitAll(ws.path(), "uses " + TOKEN);
 
-        assertThatThrownBy(() -> git.push(ws, "mike")).isInstanceOf(ApplicationFailure.class);
+        assertThatThrownBy(() -> git.push(ws, "mike"))
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
         assertThat(remoteRefs()).doesNotContain("wisp/issue-7");
     }
 
@@ -189,7 +254,10 @@ class GitActivitiesImplTest {
     void failureMessageHasStderrTailWithoutToken() {
         assertThatThrownBy(() -> GitCli.run(tmp, GitCli.authEnv(TOKEN), "rev-parse", "--verify", "nope"))
                 .isInstanceOf(GitException.class)
-                .hasMessageNotContaining(TOKEN);
+                .hasMessageNotContaining(TOKEN)
+                .hasMessageStartingWith("git rev-parse failed");
+        assertThatThrownBy(() -> GitCli.run(tmp, Map.of(), "-c", "core.x=y", "rev-parse", "--verify", "nope"))
+                .hasMessageStartingWith("git rev-parse failed");
     }
 
     @Test
@@ -198,8 +266,9 @@ class GitActivitiesImplTest {
         String basic = Base64.getEncoder().encodeToString("x-access-token:tok".getBytes());
 
         assertThat(env.get("GIT_CONFIG_VALUE_0")).contains(basic);
-        List<String> args = GitCli.command("-c", "remote.origin.mirror=false", "push", "origin",
+        String[] pushArgs = GitActivitiesImpl.pushArgs("https://github.com/acme/app.git", "wisp/issue-7");
+        assertThat(GitCli.command(pushArgs)).containsExactly("git", "push", "https://github.com/acme/app.git",
                 "refs/heads/wisp/issue-7:refs/heads/wisp/issue-7");
-        assertThat(String.join(" ", args)).doesNotContain(basic).doesNotContain("tok");
+        assertThat(String.join(" ", GitCli.command(pushArgs))).doesNotContain(basic).doesNotContain("tok");
     }
 }

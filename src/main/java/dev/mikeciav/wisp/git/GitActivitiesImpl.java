@@ -13,22 +13,32 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+/**
+ * Keeps one bare clone per repo. Remote branches live only under refs/remotes/origin/*, so a fetch
+ * never touches the local refs/heads/wisp/issue-* branches of other in-flight issues.
+ */
 @Component
 public class GitActivitiesImpl implements GitActivities {
 
     public static final String DEFAULT_REMOTE_FORMAT = "https://github.com/%s/%s.git";
 
     private static final String HEADS = "refs/heads/";
+    private static final String REMOTE_HEADS = "refs/remotes/origin/";
     private static final String AGENT_GROUP = "agent";
 
     private final WispProperties props;
     private final AccountRegistry accounts;
     private final String remoteFormat;
+    private final Map<String, ReentrantLock> repoLocks = new ConcurrentHashMap<>();
 
     @Autowired
     public GitActivitiesImpl(WispProperties props, AccountRegistry accounts) {
@@ -43,90 +53,171 @@ public class GitActivitiesImpl implements GitActivities {
 
     @Override
     public Workspace prepareWorkspace(IssueRef issue, String account) {
-        Map<String, String> auth = GitCli.authEnv(accounts.githubToken(account));
-        Path mirror = mirrorPath(issue.owner(), issue.repo());
-        Path worktree = props.paths().work().resolve(issue.owner()).resolve(issue.repo()).resolve(String.valueOf(issue.number()));
-        String branch = branchName(issue.number());
+        return withLock(issue.owner(), issue.repo(), () -> {
+            Map<String, String> auth = GitCli.authEnv(accounts.githubToken(account));
+            Path bare = barePath(issue.owner(), issue.repo());
+            Path worktree = worktreePath(issue.owner(), issue.repo(), issue.number());
+            String branch = branchName(issue.number());
 
-        if (Files.isDirectory(mirror)) {
-            // A fetch refuses to update a branch that is checked out, so clear the worktree first.
-            removeWorktree(mirror, worktree);
-            GitCli.run(mirror, auth, "remote", "update", "--prune");
-        } else {
-            createDirectories(mirror.getParent());
-            GitCli.run(mirror.getParent(), auth, "clone", "--mirror",
-                    remoteFormat.formatted(issue.owner(), issue.repo()), mirror.toString());
-            deleteTree(worktree);
-        }
+            if (Files.isDirectory(bare)) {
+                removeWorktree(bare, worktree);
+            } else {
+                createDirectories(bare.getParent());
+                GitCli.run(bare.getParent(), auth, "clone", "--bare",
+                        remoteFormat.formatted(issue.owner(), issue.repo()), bare.toString());
+                GitCli.run(bare, Map.of(), "config", "remote.origin.fetch", "+refs/heads/*:" + REMOTE_HEADS + "*");
+                // The clone copied remote branches into refs/heads; only wisp branches may live there.
+                String heads = GitCli.run(bare, Map.of(), "for-each-ref", "--format=%(refname)", HEADS).out();
+                for (String ref : heads.split("\n")) {
+                    if (!ref.isBlank()) {
+                        GitCli.run(bare, Map.of(), "update-ref", "-d", ref.strip());
+                    }
+                }
+                deleteTree(worktree);
+            }
+            GitCli.run(bare, auth, "fetch", "--prune", "origin");
+            GitCli.run(bare, auth, "remote", "set-head", "origin", "--auto");
 
-        String defaultRef = GitCli.run(mirror, Map.of(), "symbolic-ref", "HEAD").out().strip();
-        String base = defaultRef.startsWith(HEADS) ? defaultRef.substring(HEADS.length()) : defaultRef;
+            String head = GitCli.run(bare, Map.of(), "symbolic-ref", REMOTE_HEADS + "HEAD").out().strip();
+            String base = head.substring(REMOTE_HEADS.length());
 
-        createDirectories(worktree.getParent());
-        boolean exists = GitCli.exec(mirror, Map.of(), "show-ref", "--verify", "--quiet", HEADS + branch).exit() == 0;
-        if (exists) {
-            GitCli.run(mirror, Map.of(), "worktree", "add", worktree.toString(), branch);
-        } else {
-            GitCli.run(mirror, Map.of(), "worktree", "add", "-b", branch, worktree.toString(), base);
-        }
-        shareWithAgent(worktree);
-        return new Workspace(worktree.toString(), branch, base, exists);
+            createDirectories(worktree.getParent());
+            boolean exists = GitCli.exec(bare, Map.of(), "show-ref", "--verify", "--quiet", REMOTE_HEADS + branch).exit() == 0;
+            String start = exists ? REMOTE_HEADS + branch : REMOTE_HEADS + base;
+            // -B resets the local branch to the remote state: a retry discards unpushed local commits.
+            GitCli.run(bare, Map.of(), "worktree", "add", "--no-track", "-B", branch, worktree.toString(), start);
+            shareWithAgent(worktree);
+            return new Workspace(worktree.toString(), branch, base, exists);
+        });
     }
 
     @Override
     public boolean commitAll(String workspacePath, String message) {
-        Path dir = Path.of(workspacePath);
-        GitCli.run(dir, Map.of(), "add", "-A");
-        if (GitCli.exec(dir, Map.of(), "diff", "--cached", "--quiet").exit() == 0) {
-            return false;
-        }
-        GitCli.run(dir, Map.of(), "-c", "user.name=Wisp", "-c", "user.email=wisp@localhost", "commit", "-m", message);
-        return true;
+        Located loc = locate(workspacePath);
+        return withLock(loc.owner(), loc.repo(), () -> {
+            Path bare = barePath(loc.owner(), loc.repo());
+            // Pin the git dir: never let git discover the repo from the agent-writable worktree.
+            Map<String, String> env = Map.of("GIT_DIR", adminDir(bare, loc.worktree()).toString(),
+                    "GIT_WORK_TREE", loc.worktree().toString());
+            String[] safe = {"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"};
+            GitCli.run(loc.worktree(), env, concat(safe, "add", "-A"));
+            if (GitCli.exec(loc.worktree(), env, concat(safe, "diff", "--cached", "--quiet")).exit() == 0) {
+                return false;
+            }
+            GitCli.run(loc.worktree(), env, concat(safe, "-c", "user.name=Wisp", "-c", "user.email=wisp@localhost",
+                    "commit", "-m", message));
+            return true;
+        });
     }
 
     @Override
     public boolean hasCommitsAhead(Workspace ws) {
-        String count = GitCli.run(Path.of(ws.path()), Map.of(), "rev-list", "--count", ws.baseBranch() + "..HEAD").out().strip();
-        return Integer.parseInt(count) > 0;
+        Located loc = locate(ws.path());
+        return withLock(loc.owner(), loc.repo(), () -> {
+            String count = GitCli.run(barePath(loc.owner(), loc.repo()), Map.of(), "rev-list", "--count",
+                    REMOTE_HEADS + ws.baseBranch() + ".." + HEADS + ws.branch()).out().strip();
+            return Integer.parseInt(count) > 0;
+        });
     }
 
     @Override
     public void push(Workspace ws, String account) {
-        Path dir = Path.of(ws.path());
-        String range = ws.baseBranch();
-        String diff = GitCli.run(dir, Map.of(), "diff", range + "...HEAD").out();
-        String messages = GitCli.run(dir, Map.of(), "log", range + "..HEAD", "--format=%B").out();
-        SecretScanner scanner = new SecretScanner(accounts.namedSecretValues());
-        List<String> leaked = new ArrayList<>(scanner.leakedNames(diff));
-        scanner.leakedNames(messages).stream().filter(n -> !leaked.contains(n)).forEach(leaked::add);
-        if (!leaked.isEmpty()) {
-            throw SecretLeak.of(leaked);
-        }
-        // The mirror clone sets remote.origin.mirror=true, which would make a plain push
-        // behave like --mirror. Disable it and push exactly one branch, never forced.
-        String ref = HEADS + ws.branch();
-        GitCli.run(dir, GitCli.authEnv(accounts.githubToken(account)),
-                "-c", "remote.origin.mirror=false", "push", "origin", ref + ":" + ref);
+        Located loc = locate(ws.path());
+        withLock(loc.owner(), loc.repo(), () -> {
+            Path bare = barePath(loc.owner(), loc.repo());
+            String base = REMOTE_HEADS + ws.baseBranch();
+            String ref = HEADS + ws.branch();
+            // Scan exactly what will be pushed (the branch ref), from the bare repo, with attributes
+            // and diff drivers out of the picture so nothing is hidden as binary.
+            String diff = GitCli.run(bare, Map.of(), "diff", "--text", "--no-textconv", "--no-ext-diff",
+                    base + "..." + ref).out();
+            String messages = GitCli.run(bare, Map.of(), "log", base + ".." + ref, "--format=%B").out();
+            SecretScanner scanner = new SecretScanner(accounts.namedSecretValues());
+            List<String> leaked = new ArrayList<>(scanner.leakedNames(diff));
+            scanner.leakedNames(messages).stream().filter(n -> !leaked.contains(n)).forEach(leaked::add);
+            if (!leaked.isEmpty()) {
+                throw SecretLeak.of(leaked);
+            }
+            String url = remoteFormat.formatted(loc.owner(), loc.repo());
+            GitCli.run(bare, GitCli.authEnv(accounts.githubToken(account)), pushArgs(url, ws.branch()));
+            return null;
+        });
+    }
+
+    /** Plain single-branch push to a URL built here; never forced, never a configured remote. */
+    static String[] pushArgs(String url, String branch) {
+        String ref = HEADS + branch;
+        return new String[] {"push", url, ref + ":" + ref};
     }
 
     @Override
     public void removeWorkspace(Workspace ws) {
-        Path worktree = Path.of(ws.path());
-        Path repoDir = worktree.getParent();
-        Path mirror = mirrorPath(repoDir.getParent().getFileName().toString(), repoDir.getFileName().toString());
-        if (Files.isDirectory(mirror)) {
-            removeWorktree(mirror, worktree);
-        } else {
+        Located loc = locate(ws.path());
+        withLock(loc.owner(), loc.repo(), () -> {
+            Path bare = barePath(loc.owner(), loc.repo());
+            if (Files.isDirectory(bare)) {
+                removeWorktree(bare, loc.worktree());
+            } else {
+                deleteTree(loc.worktree());
+            }
+            return null;
+        });
+    }
+
+    private void removeWorktree(Path bare, Path worktree) {
+        if (Files.exists(worktree)) {
+            GitCli.exec(bare, Map.of(), "worktree", "remove", "--force", worktree.toString());
             deleteTree(worktree);
+        }
+        GitCli.run(bare, Map.of(), "worktree", "prune");
+    }
+
+    /** Finds the worktree's admin dir from git's own records in the bare repo, not the worktree's .git file. */
+    private static Path adminDir(Path bare, Path worktree) {
+        Path wanted = real(worktree.resolve(".git"));
+        Path admins = bare.resolve("worktrees");
+        try (Stream<Path> dirs = Files.isDirectory(admins) ? Files.list(admins) : Stream.empty()) {
+            for (Path dir : dirs.toList()) {
+                Path gitdir = dir.resolve("gitdir");
+                if (Files.isRegularFile(gitdir) && real(Path.of(Files.readString(gitdir).strip())).equals(wanted)) {
+                    return dir;
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        throw new GitException("No registered worktree for " + worktree);
+    }
+
+    private static Path real(Path p) {
+        try {
+            return p.toRealPath();
+        } catch (IOException e) {
+            return p.toAbsolutePath().normalize();
         }
     }
 
-    private void removeWorktree(Path mirror, Path worktree) {
-        if (Files.exists(worktree)) {
-            GitCli.exec(mirror, Map.of(), "worktree", "remove", "--force", worktree.toString());
-            deleteTree(worktree);
+    private record Located(String owner, String repo, Path worktree) {}
+
+    /** Maps a workspace path to its repo by the layout paths.work/owner/repo/n. */
+    private Located locate(String workspacePath) {
+        Path work = props.paths().work().toAbsolutePath().normalize();
+        Path path = Path.of(workspacePath).toAbsolutePath().normalize();
+        if (!path.startsWith(work) || work.relativize(path).getNameCount() != 3) {
+            throw new IllegalArgumentException("Workspace is not under the work directory: " + workspacePath);
         }
-        GitCli.run(mirror, Map.of(), "worktree", "prune");
+        Path rel = work.relativize(path);
+        return new Located(rel.getName(0).toString(), rel.getName(1).toString(), path);
+    }
+
+    private <T> T withLock(String owner, String repo, Supplier<T> action) {
+        ReentrantLock lock = repoLocks.computeIfAbsent((owner + "/" + repo).toLowerCase(Locale.ROOT), k -> new ReentrantLock());
+        lock.lock();
+        try {
+            return action.get();
+        } finally {
+            lock.unlock();
+        }
     }
 
     private void shareWithAgent(Path worktree) {
@@ -152,12 +243,23 @@ public class GitActivitiesImpl implements GitActivities {
         }
     }
 
-    private Path mirrorPath(String owner, String repo) {
+    private Path barePath(String owner, String repo) {
         return props.paths().repos().resolve(owner).resolve(repo + ".git");
+    }
+
+    private Path worktreePath(String owner, String repo, int number) {
+        return props.paths().work().resolve(owner).resolve(repo).resolve(String.valueOf(number));
     }
 
     private static String branchName(int number) {
         return "wisp/issue-" + number;
+    }
+
+    private static String[] concat(String[] a, String... b) {
+        String[] out = new String[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
     }
 
     private static void createDirectories(Path dir) {

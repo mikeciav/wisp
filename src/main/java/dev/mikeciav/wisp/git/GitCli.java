@@ -9,6 +9,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /** Thin wrapper over the git binary. Credentials travel in the environment only, never in argv. */
@@ -20,7 +22,19 @@ public final class GitCli {
     private static final long TIMEOUT_MINUTES = 15;
     private static final int MIN_REDACT_LENGTH = 8;
 
+    /** Blocking stream reads get their own virtual threads, off the common pool. */
+    private static final ExecutorService DRAINERS = Executors.newVirtualThreadPerTaskExecutor();
+
     private GitCli() {}
+
+    /** The git subcommand, skipping leading "-c key=value" pairs. */
+    static String subcommand(String[] args) {
+        int i = 0;
+        while (i + 1 < args.length && args[i].equals("-c")) {
+            i += 2;
+        }
+        return i < args.length ? args[i] : "";
+    }
 
     /** Env entries that make git send the token as a basic-auth header to github.com. */
     public static Map<String, String> authEnv(String token) {
@@ -44,7 +58,7 @@ public final class GitCli {
     public static GitResult run(Path dir, Map<String, String> extraEnv, String... args) {
         GitResult result = exec(dir, extraEnv, args);
         if (result.exit() != 0) {
-            throw new GitException("git " + args[0] + " failed (exit " + result.exit() + "): " + tail(result.err()));
+            throw new GitException("git " + subcommand(args) + " failed (exit " + result.exit() + "): " + tail(result.err()));
         }
         return result;
     }
@@ -59,18 +73,18 @@ public final class GitCli {
         try {
             Process p = pb.start();
             p.getOutputStream().close();
-            CompletableFuture<String> err = CompletableFuture.supplyAsync(() -> read(p.getErrorStream()));
-            CompletableFuture<String> out = CompletableFuture.supplyAsync(() -> read(p.getInputStream()));
+            CompletableFuture<String> err = CompletableFuture.supplyAsync(() -> read(p.getErrorStream()), DRAINERS);
+            CompletableFuture<String> out = CompletableFuture.supplyAsync(() -> read(p.getInputStream()), DRAINERS);
             if (!p.waitFor(TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
                 p.destroyForcibly();
-                throw new GitException("git " + args[0] + " timed out");
+                throw new GitException("git " + subcommand(args) + " timed out");
             }
             return new GitResult(p.exitValue(), out.join(), redact(err.join(), extraEnv));
         } catch (IOException e) {
-            throw new GitException("git " + args[0] + " could not start", e);
+            throw new GitException("git " + subcommand(args) + " could not start", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new GitException("git " + args[0] + " interrupted", e);
+            throw new GitException("git " + subcommand(args) + " interrupted", e);
         }
     }
 
