@@ -33,6 +33,17 @@ class AccountRegistryTest {
     }
 
     @Test
+    void repoLookupIsCaseInsensitive() {
+        assertThat(registry().accountFor("Some-Org/Team-App")).isEqualTo("wife");
+    }
+
+    @Test
+    void configuredRepoCaseIsNormalized() {
+        AccountProperties a = account(dir.resolve("g"), dir.resolve("c"), "Mike/Wisp");
+        assertThat(a.repos()).containsExactly("mike/wisp");
+    }
+
+    @Test
     void unknownRepoIsRejected() {
         assertThatThrownBy(() -> registry().accountFor("x/y")).isInstanceOf(IllegalArgumentException.class);
     }

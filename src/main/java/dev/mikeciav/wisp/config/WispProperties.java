@@ -2,6 +2,8 @@ package dev.mikeciav.wisp.config;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
@@ -16,7 +18,7 @@ public record WispProperties(
         @DefaultValue Paths paths) {
 
     public WispProperties {
-        accounts = accounts == null ? Map.of() : Map.copyOf(accounts);
+        accounts = accounts == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(accounts));
     }
 
     public record Agent(

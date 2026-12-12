@@ -6,11 +6,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
 @Component
 public class AccountRegistry {
+
+    /** Shortest token we accept; SecretScanner uses the same bound so a scanned value is never trivially short. */
+    public static final int MIN_SECRET_LENGTH = 8;
 
     private final WispProperties props;
 
@@ -19,8 +23,9 @@ public class AccountRegistry {
     }
 
     public String accountFor(String repoFullName) {
+        String wanted = repoFullName == null ? null : repoFullName.toLowerCase(Locale.ROOT);
         return props.accounts().entrySet().stream()
-                .filter(e -> e.getValue().repos().contains(repoFullName))
+                .filter(e -> e.getValue().repos().contains(wanted))
                 .map(Map.Entry::getKey)
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException(
