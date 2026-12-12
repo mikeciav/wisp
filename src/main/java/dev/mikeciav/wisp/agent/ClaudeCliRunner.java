@@ -35,17 +35,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * Runs the Claude CLI on a worktree inside the sandbox. The prompt goes in on stdin and the token in the
  * environment, never in argv. Every stdout line is redacted and teed to a per-run stream log outside the worktree.
+ *
+ * <p>When the sandbox gives the CLI its own process group, every signal goes to the whole group, and the group
+ * is SIGKILLed once more after the CLI exits for any reason. Nothing the agent started (background jobs, MCP
+ * servers) is still running when this returns. Without setsid (macOS dev) it falls back to the pid plus its
+ * live descendants.
  */
 @Component
 public class ClaudeCliRunner {
 
-    /** {@code outputTail} is the redacted end of stderr and stdout, for failure messages. */
+    /**
+     * {@code lastUsage} is the latest usage snapshot, or, once paused, the snapshot that triggered the pause.
+     * {@code outputTail} is the redacted end of stderr and stdout, for failure messages.
+     */
     public record RunResult(
             int exit,
             String sessionId,
@@ -57,10 +67,12 @@ public class ClaudeCliRunner {
 
     static final String AGENT_PATH = "/usr/local/bin:/usr/bin:/bin";
     static final int TAIL_CHARS = 4_000;
+    static final Duration DEFAULT_SIGINT_GRACE = Duration.ofSeconds(20);
     private static final String AGENT_GROUP = "agent";
     private static final Duration DEFAULT_TICK = Duration.ofSeconds(30);
-    private static final Duration SIGINT_GRACE = Duration.ofSeconds(20);
     private static final Duration DRAIN_GRACE = Duration.ofSeconds(10);
+    private static final Duration EXIT_AFTER_KILL = Duration.ofSeconds(5);
+    private static final Logger log = LoggerFactory.getLogger(ClaudeCliRunner.class);
 
     /** Blocking pipe work gets virtual threads, off the common pool. */
     private static final ExecutorService THREADS = Executors.newVirtualThreadPerTaskExecutor();
@@ -71,25 +83,33 @@ public class ClaudeCliRunner {
     private final Sandbox sandbox;
     private final Clock clock;
     private final Duration tick;
+    private final Duration sigintGrace;
 
     @Autowired
     public ClaudeCliRunner(WispProperties props, AccountRegistry accounts, UsageTracker tracker) {
-        this(props, accounts, tracker, Sandbox.forMode(props.agent().sandbox()), Clock.systemUTC(), DEFAULT_TICK);
+        this(props, accounts, tracker, Sandbox.forMode(props.agent().sandbox()), Clock.systemUTC(), DEFAULT_TICK,
+                DEFAULT_SIGINT_GRACE);
     }
 
     ClaudeCliRunner(WispProperties props, AccountRegistry accounts, UsageTracker tracker, Sandbox sandbox,
-            Clock clock, Duration tick) {
+            Clock clock, Duration tick, Duration sigintGrace) {
         this.props = props;
         this.accounts = accounts;
         this.tracker = tracker;
         this.sandbox = sandbox;
         this.clock = clock;
         this.tick = tick;
+        this.sigintGrace = sigintGrace;
     }
 
     static List<String> command(String claudeBinary) {
         return List.of(claudeBinary, "-p", "--output-format", "stream-json", "--verbose",
                 "--dangerously-skip-permissions");
+    }
+
+    /** True when the CLI runs as the {@code agent} user, so its files must never be root-owned. */
+    boolean runsAsAgent() {
+        return sandbox instanceof SetprivSandbox;
     }
 
     /** The whole agent environment: nothing is inherited from Wisp. */
@@ -109,7 +129,7 @@ public class ClaudeCliRunner {
 
     /**
      * Runs the agent to completion. {@code onEvent} sees every stream event and {@code onTick} runs on a timer
-     * while the process lives; if either throws, the process is killed and the exception is rethrown here.
+     * while the process lives; if either throws, the process group is killed and the exception is rethrown here.
      */
     public RunResult run(AgentRequest req, Consumer<StreamEvent> onEvent, Runnable onTick) {
         Path workDir = Path.of(req.workspacePath()).toAbsolutePath().normalize();
@@ -123,8 +143,12 @@ public class ClaudeCliRunner {
         Path streamLog = runDir.resolve("stream.jsonl");
         boolean returned = false;
         try {
-            Files.createDirectories(resultDir);
-            if (sandbox instanceof SetprivSandbox) {
+            Files.createDirectories(runDir);
+            // Traversable but not listable by the agent; the stream log is Wisp's alone.
+            Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwx--x--x"));
+            Files.createFile(streamLog, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            Files.createDirectory(resultDir);
+            if (runsAsAgent()) {
                 shareWithAgent(resultDir);
             }
             String token = accounts.claudeToken(req.account());
@@ -156,34 +180,37 @@ public class ClaudeCliRunner {
         State state = new State();
         Tail stdoutTail = new Tail(TAIL_CHARS / 2);
         Tail stderrTail = new Tail(TAIL_CHARS / 2);
-        Writer log = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8);
+        Writer logFile = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8);
 
         THREADS.submit(() -> writePrompt(p, req.prompt()));
         Future<?> stderr = THREADS.submit(() -> drain(p.getErrorStream(), state, line -> stderrTail.append(redactor.apply(line))));
         Future<?> stdout = THREADS.submit(() -> drain(p.getInputStream(), state, line -> {
             String safe = redactor.apply(line);
-            write(log, safe);
+            write(logFile, safe);
             stdoutTail.append(safe);
             handle(StreamJsonParser.parse(line, clock.instant()), p, req, onEvent, state);
         }));
 
-        try (log) {
+        try (logFile) {
             try {
                 while (!p.waitFor(tick.toMillis(), TimeUnit.MILLISECONDS)) {
                     if (state.failure.get() == null) {
                         onTick.run();
                     } else {
                         // A drain or callback failed and stopped reading: don't leave the CLI blocked on a pipe.
-                        destroyTree(p);
+                        kill(p);
                     }
                 }
             } catch (InterruptedException e) {
-                destroyTree(p);
+                kill(p);
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted while waiting for the Claude CLI", e);
             } catch (RuntimeException e) {
-                destroyTree(p);
+                kill(p);
                 throw e;
+            } finally {
+                awaitExit(p);
+                sweep(p);
             }
             finishDraining(p, state, stdout, stderr);
         }
@@ -201,9 +228,13 @@ public class ClaudeCliRunner {
             state.sessionId = init.sessionId();
         } else if (ev instanceof StreamEvent.RateLimit rl) {
             tracker.record(req.account(), rl.usage());
-            state.lastUsage = rl.usage();
-            if (rl.usage().over(req.usagePauseAt()) && state.paused.compareAndSet(false, true)) {
-                interrupt(p);
+            // Once paused, lastUsage stays the triggering snapshot so resumeAt comes from it.
+            if (!state.paused.get()) {
+                state.lastUsage = rl.usage();
+                if (rl.usage().over(req.usagePauseAt())) {
+                    state.paused.set(true);
+                    interrupt(p);
+                }
             }
         }
         if (state.failure.get() != null) {
@@ -213,34 +244,78 @@ public class ClaudeCliRunner {
             onEvent.accept(ev);
         } catch (RuntimeException e) {
             state.failure.compareAndSet(null, e);
-            destroyTree(p);
+            kill(p);
         }
     }
 
     /** SIGINT lets the CLI save its session; if it is still alive after the grace period it is killed. */
-    private static void interrupt(Process p) {
-        try {
-            Process kill = new ProcessBuilder("kill", "-INT", String.valueOf(p.pid()))
-                    .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-            kill.waitFor(5, TimeUnit.SECONDS);
-        } catch (IOException e) {
-            // Fall through to the forced kill below.
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+    private void interrupt(Process p) {
+        signal(p, "INT", true);
         THREADS.submit(() -> {
-            if (!p.waitFor(SIGINT_GRACE.toMillis(), TimeUnit.MILLISECONDS)) {
-                destroyTree(p);
+            if (!p.waitFor(sigintGrace.toMillis(), TimeUnit.MILLISECONDS)) {
+                kill(p);
             }
             return null;
         });
     }
 
+    /** SIGKILLs the CLI and everything in its process group (or its live descendants, without setsid). */
+    private void kill(Process p) {
+        if (sandbox.ownProcessGroup()) {
+            signal(p, "KILL", p.isAlive());
+        }
+        p.descendants().forEach(ProcessHandle::destroyForcibly);
+        p.destroyForcibly();
+    }
+
     /**
-     * Waits for the pipes to hit EOF. A leftover descendant can hold a pipe open after the CLI exits, so after a
-     * grace period the descendants are killed and the pipes closed.
+     * After the CLI has exited, kills whatever is left of its process group. "No such process" is the normal
+     * case, so a failure isn't logged.
+     */
+    private void sweep(Process p) {
+        if (sandbox.ownProcessGroup()) {
+            signal(p, "KILL", false);
+        } else {
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
+        }
+    }
+
+    /** Sends a signal with the kill binary, to the process group when there is one. Logs failures, no secrets. */
+    private void signal(Process p, String sig, boolean warnOnFailure) {
+        String target = sandbox.ownProcessGroup() ? "-" + p.pid() : String.valueOf(p.pid());
+        try {
+            Process kill = new ProcessBuilder("kill", "-" + sig, "--", target)
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            if (!kill.waitFor(5, TimeUnit.SECONDS)) {
+                kill.destroyForcibly();
+                if (warnOnFailure) {
+                    log.warn("kill -{} {} timed out", sig, target);
+                }
+            } else if (kill.exitValue() != 0 && warnOnFailure) {
+                log.warn("kill -{} {} failed with exit {}", sig, target, kill.exitValue());
+            }
+        } catch (IOException e) {
+            if (warnOnFailure) {
+                log.warn("kill -{} {} could not run: {}", sig, target, e.getMessage());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void awaitExit(Process p) {
+        try {
+            p.waitFor(EXIT_AFTER_KILL.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Waits for the pipes to hit EOF. Something outside the group can still hold a pipe open, so after a grace
+     * period the descendants are killed and the pipes closed.
      */
     private static void finishDraining(Process p, State state, Future<?>... drains) {
         if (await(drains, DRAIN_GRACE)) {
@@ -293,19 +368,14 @@ public class ClaudeCliRunner {
         }
     }
 
-    private static void write(Writer log, String line) {
+    private static void write(Writer logFile, String line) {
         try {
-            log.write(line);
-            log.write('\n');
-            log.flush();
+            logFile.write(line);
+            logFile.write('\n');
+            logFile.flush();
         } catch (IOException e) {
             throw new UncheckedIOException("Writing the stream log failed", e);
         }
-    }
-
-    private static void destroyTree(Process p) {
-        p.descendants().forEach(ProcessHandle::destroyForcibly);
-        p.destroyForcibly();
     }
 
     private static void closeQuietly(InputStream in) {

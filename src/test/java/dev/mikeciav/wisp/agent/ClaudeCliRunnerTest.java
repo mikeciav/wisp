@@ -6,12 +6,15 @@ import dev.mikeciav.wisp.model.AgentRequest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class ClaudeCliRunnerTest {
@@ -79,20 +82,55 @@ class ClaudeCliRunnerTest {
     }
 
     @Test
+    void runDirIsTraverseOnlyAndStreamLogPrivate() throws IOException {
+        AgentTestSupport s = new AgentTestSupport(tmp, "done.sh");
+        ClaudeCliRunner.RunResult r = s.runner().run(new AgentRequest("mike", s.worktree.toString(), PROMPT, 0.9), ev -> {});
+
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(r.streamLog().getParent()))).isEqualTo("rwx--x--x");
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(r.streamLog()))).isEqualTo("rw-------");
+    }
+
+    @Test
     void setprivWrapsCommandAndReplacesEnv() {
-        ProcessBuilder pb = new SetprivSandbox().wrap(List.of("claude", "-p"), tmp, Map.of("PATH", "/bin", "HOME", "/h"));
+        ProcessBuilder pb = new SetprivSandbox(null).wrap(List.of("claude", "-p"), tmp, Map.of("PATH", "/bin", "HOME", "/h"));
 
         assertThat(pb.command()).containsExactly(
-                "setpriv", "--reuid=agent", "--regid=agent", "--init-groups", "--", "claude", "-p");
+                "setpriv", "--reuid=agent", "--regid=agent", "--init-groups", "--no-new-privs", "--", "claude", "-p");
         assertThat(pb.environment()).isEqualTo(Map.of("PATH", "/bin", "HOME", "/h"));
         assertThat(pb.directory()).isEqualTo(tmp.toFile());
     }
 
     @Test
+    void setsidIsOutermostWhenAvailable() {
+        SetprivSandbox setpriv = new SetprivSandbox("/usr/bin/setsid");
+        assertThat(setpriv.ownProcessGroup()).isTrue();
+        assertThat(setpriv.wrap(List.of("claude"), tmp, Map.of()).command()).containsExactly("/usr/bin/setsid",
+                "setpriv", "--reuid=agent", "--regid=agent", "--init-groups", "--no-new-privs", "--", "claude");
+
+        NoSandbox none = new NoSandbox("/usr/bin/setsid");
+        assertThat(none.ownProcessGroup()).isTrue();
+        assertThat(none.wrap(List.of("claude"), tmp, Map.of()).command()).containsExactly("/usr/bin/setsid", "claude");
+        assertThat(new NoSandbox(null).ownProcessGroup()).isFalse();
+    }
+
+    @Test
     void noSandboxRunsCommandAsIsWithReplacedEnv() {
-        ProcessBuilder pb = new NoSandbox().wrap(List.of("claude", "-p"), tmp, Map.of("PATH", "/bin"));
+        ProcessBuilder pb = new NoSandbox(null).wrap(List.of("claude", "-p"), tmp, Map.of("PATH", "/bin"));
 
         assertThat(pb.command()).containsExactly("claude", "-p");
         assertThat(pb.environment()).isEqualTo(Map.of("PATH", "/bin"));
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX) // setsid and /proc
+    void setsidKeepsThePidAndMakesItTheGroupLeader() throws Exception {
+        String setsid = Sandbox.findSetsid();
+        assertThat(setsid).isNotNull();
+        Process p = new NoSandbox(setsid).wrap(List.of("/bin/sh", "-c", "echo $$; cut -d' ' -f5 /proc/$$/stat"),
+                tmp, Map.of("PATH", "/usr/bin:/bin")).start();
+        List<String> out = new String(p.getInputStream().readAllBytes()).lines().toList();
+        p.waitFor();
+
+        assertThat(out).containsExactly(String.valueOf(p.pid()), String.valueOf(p.pid()));
     }
 }

@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.stereotype.Component;
@@ -29,6 +30,8 @@ public class AgentActivitiesImpl implements AgentActivities {
 
     /** A result file is a few short strings; anything bigger is not one. */
     static final int MAX_RESULT_BYTES = 1 << 20;
+
+    private static final String ROOT = "root";
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -61,13 +64,28 @@ public class AgentActivitiesImpl implements AgentActivities {
     private AgentOutcome outcome(AgentRequest req, ClaudeCliRunner.RunResult r) {
         String log = r.streamLog().toString();
         if (r.pausedForUsage()) {
+            // Work the agent finished before the pause landed (clean exit, valid result) is kept.
+            if (r.exit() == 0 && Files.exists(r.resultFile(), LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    return parse(r, log);
+                } catch (ApplicationFailure e) {
+                    if (SecretLeak.TYPE.equals(e.getType())) {
+                        throw e;
+                    }
+                }
+            }
+            // A pause before the init event leaves sessionId null; resuming then starts a fresh session.
             return new AgentOutcome(AgentStatus.PAUSED, null, null, null, null, r.sessionId(),
                     r.lastUsage().resumeAt(req.usagePauseAt()), log);
         }
         if (r.exit() != 0) {
             throw failed("Claude exited with code " + r.exit() + "\n" + r.outputTail());
         }
-        String json = readResult(r);
+        return parse(r, log);
+    }
+
+    private AgentOutcome parse(ClaudeCliRunner.RunResult r, String log) {
+        String json = readResult(r, runner.runsAsAgent() ? ROOT : null);
         List<String> leaked = new SecretScanner(accounts.namedSecretValues()).leakedNames(json);
         if (!leaked.isEmpty()) {
             throw SecretLeak.of(leaked);
@@ -82,26 +100,55 @@ public class AgentActivitiesImpl implements AgentActivities {
             throw failed("Result file is not a JSON object\n" + r.outputTail());
         }
         return switch (node.path("status").asText("")) {
-            case "done" -> new AgentOutcome(AgentStatus.DONE, text(node, "summary"), text(node, "prTitle"),
-                    text(node, "commitMessage"), null, r.sessionId(), null, log);
-            case "blocked" -> new AgentOutcome(AgentStatus.BLOCKED, null, null, null, text(node, "handback"),
-                    r.sessionId(), null, log);
+            case "done" -> {
+                require(node, r, "summary", "prTitle", "commitMessage");
+                yield new AgentOutcome(AgentStatus.DONE, text(node, "summary"), text(node, "prTitle"),
+                        text(node, "commitMessage"), null, r.sessionId(), null, log);
+            }
+            case "blocked" -> {
+                require(node, r, "handback");
+                yield new AgentOutcome(AgentStatus.BLOCKED, null, null, null, text(node, "handback"),
+                        r.sessionId(), null, log);
+            }
             default -> throw failed("Result file has no valid status (want \"done\" or \"blocked\")\n" + r.outputTail());
         };
     }
 
-    /** Reads the agent-written result file without following symlinks, capped in size. */
-    private static String readResult(ClaudeCliRunner.RunResult r) {
+    private static void require(JsonNode node, ClaudeCliRunner.RunResult r, String... fields) {
+        List<String> missing = Arrays.stream(fields).filter(f -> {
+            String v = text(node, f);
+            return v == null || v.isBlank();
+        }).toList();
+        if (!missing.isEmpty()) {
+            throw failed("Result file is missing " + String.join(", ", missing) + " for status \""
+                    + node.path("status").asText() + "\"\n" + r.outputTail());
+        }
+    }
+
+    /**
+     * Reads the agent-written result file: a regular file (symlinks are not followed), with a single link (no
+     * hardlink to a file elsewhere), not owned by {@code forbiddenOwner} when set, and capped in size. The agent's
+     * process group is already dead here, so nothing can swap the file between these checks and the read.
+     */
+    static String readResult(ClaudeCliRunner.RunResult r, String forbiddenOwner) {
         Path file = r.resultFile();
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw failed("Claude exited 0 without writing a result file\n" + r.outputTail());
         }
-        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            byte[] bytes = in.readNBytes(MAX_RESULT_BYTES + 1);
-            if (bytes.length > MAX_RESULT_BYTES) {
-                throw failed("Result file is larger than " + MAX_RESULT_BYTES + " bytes");
+        try {
+            if (((Number) Files.getAttribute(file, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).intValue() != 1) {
+                throw failed("Result file has more than one hard link");
             }
-            return new String(bytes, StandardCharsets.UTF_8);
+            if (forbiddenOwner != null && forbiddenOwner.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS).getName())) {
+                throw failed("Result file is owned by " + forbiddenOwner + ", not the agent");
+            }
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] bytes = in.readNBytes(MAX_RESULT_BYTES + 1);
+                if (bytes.length > MAX_RESULT_BYTES) {
+                    throw failed("Result file is larger than " + MAX_RESULT_BYTES + " bytes");
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
         } catch (IOException e) {
             throw failed("Result file could not be read\n" + r.outputTail());
         }

@@ -38,6 +38,32 @@ final class AgentTestSupport {
     }
 
     ClaudeCliRunner runner() {
-        return new ClaudeCliRunner(props, accounts, tracker, new NoSandbox(), Clock.systemUTC(), Duration.ofMillis(200));
+        return runner(ClaudeCliRunner.DEFAULT_SIGINT_GRACE);
+    }
+
+    ClaudeCliRunner runner(Duration sigintGrace) {
+        return new ClaudeCliRunner(props, accounts, tracker, new NoSandbox(), Clock.systemUTC(), Duration.ofMillis(200),
+                sigintGrace);
+    }
+
+    /** Writes an executable fake CLI script under {@code dir} and returns its absolute path. */
+    static String script(Path dir, String name, String body) throws IOException {
+        Path file = dir.resolve(name);
+        Files.writeString(file, "#!/bin/sh\ncat > /dev/null\n" + body);
+        file.toFile().setExecutable(true);
+        return file.toAbsolutePath().toString();
+    }
+
+    /** True once the process with the pid stored in {@code pidFile} is gone, polling for up to 5s. */
+    static boolean deadWithin5s(Path pidFile) throws IOException, InterruptedException {
+        long pid = Long.parseLong(Files.readString(pidFile).strip());
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (ProcessHandle.of(pid).map(h -> !h.isAlive()).orElse(true)) {
+                return true;
+            }
+            Thread.sleep(50);
+        }
+        return false;
     }
 }

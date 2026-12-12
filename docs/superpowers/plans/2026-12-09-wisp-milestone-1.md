@@ -424,7 +424,8 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 - Consumes: `StreamJsonParser`, `UsageTracker`, `AccountRegistry.claudeToken`, `AgentRequest`, `AgentOutcome`
 - Produces:
   - `interface Sandbox { ProcessBuilder wrap(List<String> command, Path workDir, Map<String,String> env); }`
-    - `SetprivSandbox` prefixes `setpriv --reuid=agent --regid=agent --init-groups --` and replaces the environment entirely with `env`.
+    - `SetprivSandbox` prefixes `setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --` and replaces the environment entirely with `env`.
+    - When `setsid` exists (Linux), both sandboxes put it outermost (`setsid setpriv ... claude ...`), so the CLI's pid is its process group id. Signals go to the whole group, and the group is SIGKILLed once more after the CLI exits for any reason. Without setsid (macOS dev) the runner falls back to the pid plus its descendants.
     - `NoSandbox` (dev and tests only) runs the command as-is with the environment replaced by `env`.
   - The agent env is exactly `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<paths.agentHomes>/<account>`, `CLAUDE_CODE_OAUTH_TOKEN`, `WISP_RESULT=<tmp>/result-<uuid>.json` and `DISABLE_AUTOUPDATER=1`. The result directory is outside the worktree.
   - `ClaudeCliRunner.run(AgentRequest req, Consumer<StreamEvent> onEvent)` returns `RunResult(int exit, String sessionId, UsageSnapshot lastUsage, boolean pausedForUsage, Path resultFile, Path streamLog, String outputTail)` (`outputTail` is the redacted end of stdout/stderr, for failure messages). It runs `<claudeBinary> -p --output-format stream-json --verbose --dangerously-skip-permissions` in the worktree, writes the prompt to stdin and closes it, and tees every line to `streamLog`.
@@ -709,6 +710,7 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
   - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
   - Create the user and group `agent` with no login shell. Wisp runs as root.
   - Set `ENV wisp.agent.sandbox=setpriv`.
+  - The container needs an init that reaps orphans (`tini` as entrypoint or compose `init: true`), and must ship `setsid` and `kill` (`util-linux`, `procps`) for the runner's process-group kill (Task 9).
 - [ ] **Step 2: Write `temporal/Dockerfile` and `compose.yaml`.**
   - **`temporal`:** installs the Temporal CLI and runs `temporal server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Volume `/srv/wisp/temporal:/data`. UI port `8233`.
   - **`wisp`:** depends on `temporal`. Mounts:
