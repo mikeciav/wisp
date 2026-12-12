@@ -58,4 +58,17 @@ class UsageTrackerTest {
         tracker.record("a", snap(0.95, NOW.minusSeconds(10), 0.1, null, false));
         assertThat(gate.usageGate("a", 0.90)).isNull();
     }
+
+    @Test
+    void gateIsPerAccount() {
+        tracker.record("mike", snap(0.95, NOW.plusSeconds(3600), 0.1, null, false));
+        assertThat(gate.usageGate("mike", 0.90)).isNotNull();
+        assertThat(gate.usageGate("stacey", 0.90)).isNull();
+    }
+
+    @Test
+    void overWithNullResetFallsBackToObservedPlus30m() {
+        tracker.record("a", snap(0.95, null, 0.1, null, false));
+        assertThat(gate.usageGate("a", 0.90)).isEqualTo(NOW.plus(java.time.Duration.ofMinutes(30)));
+    }
 }

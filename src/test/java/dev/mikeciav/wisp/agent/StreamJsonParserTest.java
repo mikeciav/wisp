@@ -73,6 +73,40 @@ class StreamJsonParserTest {
     }
 
     @Test
+    void outOfRangeResetIsNull() {
+        var ev = (StreamEvent.RateLimit) StreamJsonParser.parse(
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{"
+                        + "\"five_hour\":{\"utilization\":0.5,\"resetsAt\":1e30},"
+                        + "\"seven_day\":{\"utilization\":0.5,\"resetsAt\":\"soon\"}}}}",
+                NOW);
+        assertThat(ev.usage().fiveHourResetsAt()).isNull();
+        assertThat(ev.usage().sevenDayResetsAt()).isNull();
+        assertThat(ev.usage().fiveHour()).isEqualTo(0.5);
+    }
+
+    @Test
+    void windowlessRateLimitEventIsOther() {
+        var other = new StreamEvent.Other("rate_limit_event");
+        assertThat(StreamJsonParser.parse("{\"type\":\"rate_limit_event\"}", NOW)).isEqualTo(other);
+        assertThat(StreamJsonParser.parse(
+                        "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"unifiedWindows\":{}}}", NOW))
+                .isEqualTo(other);
+        var rejected = StreamJsonParser.parse(
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}", NOW);
+        assertThat(((StreamEvent.RateLimit) rejected).usage().rejected()).isTrue();
+    }
+
+    @Test
+    void singleWindowKeepsMissingAsZero() {
+        var ev = (StreamEvent.RateLimit) StreamJsonParser.parse(
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{"
+                        + "\"seven_day\":{\"utilization\":0.7,\"resetsAt\":1797127200}}}}",
+                NOW);
+        assertThat(ev.usage().fiveHour()).isZero();
+        assertThat(ev.usage().sevenDay()).isEqualTo(0.7);
+    }
+
+    @Test
     void normalFixture() throws IOException {
         List<StreamEvent> events = fixture("normal.jsonl");
         assertThat(events).hasSize(4);
