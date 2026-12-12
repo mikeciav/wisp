@@ -1,0 +1,14 @@
+app = "wisp-ap-temporal"
+primary_region = "iad"
+
+# No public services: Wisp reaches it over Fly's private network.
+# The UI is reached with: fly proxy 8233 -a wisp-ap-temporal
+
+[mounts]
+  source = "temporal_data"
+  destination = "/data"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

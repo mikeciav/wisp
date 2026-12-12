@@ -274,6 +274,71 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ---
 
+### Task 6a: Deploy smoke test on Fly.io
+
+Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 16 forward, and Task 16 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+
+**Files:**
+- Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
+- Test: `src/test/java/dev/mikeciav/wisp/ops/SelfCheckTest.java`
+
+**Interfaces:**
+- Consumes: `GitHubGateway.viewerLogin`, `GitHubGateway.projectMeta`, `AccountRegistry`, `WispProperties`, and the starter's `WorkflowServiceStubs`.
+- Produces:
+  - `interface TemporalPing { String ping(); }`, which returns a short description such as the server version, or throws. The real implementation calls `getSystemInfo` on the starter's `WorkflowServiceStubs`.
+  - `SelfCheck`, a listener on `ApplicationReadyEvent`, active only when `wisp.self-check.enabled=true` (default false). It does three things:
+    - for each account, calls `viewerLogin` and logs `self-check github ok account=<name> login=<login>`;
+    - if the account has a project, calls `projectMeta` and logs `self-check project ok account=<name> statusOptions=[...] missing=[...]`, where `missing` lists configured status names absent from the board;
+    - calls `TemporalPing.ping()` and logs `self-check temporal ok target=<target> <desc>`.
+
+    Each failure logs `self-check <part> FAILED account=<name> error=<ExceptionClass>: <message>` at WARN and never throws. Messages never include tokens.
+
+**Decisions:**
+- **`Dockerfile`, multi-stage.**
+  - Build stage `eclipse-temurin:25-jdk`: copy `mvnw`, `.mvn` and `pom.xml`, then run `./mvnw -B -q dependency:go-offline`. Copy `src`, then run `./mvnw -B -q package -DskipTests`.
+  - Runtime stage `eclipse-temurin:25-jre`:
+    - apt-install `git`, `util-linux` (for `setpriv`), `curl` and `ca-certificates`.
+    - Install the Claude CLI pinned to **2.1.341** with the native installer, and copy the real binary (`readlink -f`) to `/usr/local/bin/claude`. A build step runs `claude --version`.
+    - Create the user `agent` with no login shell. Wisp itself runs as root.
+    - `ENTRYPOINT ["java","-XX:+UseSerialGC","-XX:MaxRAMPercentage=60","-jar","/app/wisp.jar"]`.
+- **`.dockerignore`:** `target/`, `.git/`, `.superpowers/`, `.idea/`, `*.env`, `docs/`.
+- **`fly.toml` (`wisp-ap`):**
+  - `primary_region = "iad"`, with **no** `[http_service]`, because Wisp has no inbound traffic.
+  - `[[vm]]`: `memory = "512mb"`, `cpu_kind = "shared"`, `cpus = 1`.
+  - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
+  - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
+- **`application-fly.yml`:**
+  - `spring.main.keep-alive: true` keeps the JVM up until Task 15's workers do.
+  - `wisp.self-check.enabled: true`.
+  - One account, `mike`, with token files at the paths above, `ntfy-topic: wisp-mike`, `repos: [mikeciav/wisp]` and `project: {owner: mikeciav, number: 1}`. That project is read-only for the smoke test.
+  - Paths stay at the defaults (`/srv/wisp/...`).
+- **`deploy/fly-temporal`:**
+  - A Debian-slim image with the Temporal CLI installed (`curl -sSf https://temporal.download/cli.sh | sh`). It runs `temporal server start-dev --ip :: --db-filename /data/temporal.db --ui-port 8233 --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Fly's private network is IPv6, so it binds `::`. If `start-dev` rejects `::`, find the flag that listens on IPv6 and note it in the report.
+  - Its `fly.toml`: app `wisp-ap-temporal`, region `iad`, `[mounts] source = "temporal_data"`, `destination = "/data"`, a 512mb VM, and no public services. The UI is reached with `fly proxy 8233 -a wisp-ap-temporal`.
+- **`.github/workflows/deploy.yml`:** it runs on `push` to `main` and on `workflow_dispatch`, with `concurrency: deploy`.
+  - Job `test`: `actions/setup-java` (Temurin 25, Maven cache), then `./mvnw -B test`.
+  - Job `deploy` (needs `test`): `superfly/flyctl-actions/setup-flyctl`, then `flyctl deploy --remote-only`, with `FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}`.
+  - It deploys only `wisp-ap`. `wisp-ap-temporal` is deployed by hand.
+- **`docs/deploy-fly.md`:** a runbook written in Mike's voice (use the write-like-mike skill). It covers:
+  - creating `wisp-ap-temporal` and its volume, and deploying it;
+  - Mike setting `MIKE_GITHUB_PAT` (a classic PAT with `repo` and `project`) and `MIKE_CLAUDE_TOKEN` (from `claude setup-token`) himself with `fly secrets set`;
+  - creating a deploy token (`fly tokens create deploy -a wisp-ap`) and storing it as the repo secret `FLY_API_TOKEN`;
+  - turning off Fly's own GitHub auto-deploy;
+  - reading `fly logs -a wisp-ap` for the `self-check` lines.
+- No new dependencies.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests** (`SelfCheckTest`, using a fake `GitHubGateway`, a fake `TemporalPing` and Spring's `OutputCaptureExtension`):
+  - `logsGithubOkPerAccount`
+  - `logsMissingProjectStatuses`, where the board has `Backlog`, `In progress`, `In review` and `Done`, so the result is `missing=[Ready for Claude, Needs human]`
+  - `githubFailureIsLoggedNotThrown`, which also asserts the token value is absent from the output
+  - `temporalFailureIsLoggedNotThrown`
+  - `disabledByDefault`, where the bean is absent without the property
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS. Run `docker build -t wisp .` if Docker is available locally. If it isn't, run `fly deploy --build-only --remote-only -a wisp-ap`, which builds on Fly's builder without deploying. Expected: the image builds and `claude --version` prints `2.1.341`.
+- [ ] **Step 4: Commit** with `feat: Fly.io deploy smoke test (Dockerfile, fly configs, self-check, deploy workflow)`.
+
+---
+
 ### Task 7: Git CLI and git activities
 
 **Files:**
