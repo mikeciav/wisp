@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -60,6 +61,7 @@ public class HttpGitHubGateway implements GitHubGateway {
 
     @Override
     public List<IssueRef> openIssuesWithLabel(String token, String repoFullName, String label) {
+        ref(repoFullName, 0); // fail on a malformed name before any request
         String first = baseUrl + "/repos/" + repoFullName + "/issues?labels=" + enc(label)
                 + "&state=open&per_page=100";
         List<IssueRef> result = new ArrayList<>();
@@ -124,7 +126,7 @@ public class HttpGitHubGateway implements GitHubGateway {
         if (r.statusCode() == 404) {
             return false;
         }
-        String permission = json(check(r)).path("permission").asText();
+        String permission = json(check(token, r)).path("permission").asText();
         return permission.equals("admin") || permission.equals("write");
     }
 
@@ -138,7 +140,7 @@ public class HttpGitHubGateway implements GitHubGateway {
         if (r.statusCode() == 404) {
             return Optional.empty();
         }
-        return Optional.of(check(r));
+        return Optional.of(check(token, r));
     }
 
     @Override
@@ -151,7 +153,7 @@ public class HttpGitHubGateway implements GitHubGateway {
         HttpResponse<String> r = raw(token, "DELETE",
                 issuePath(issue) + "/labels/" + enc(label).replace("+", "%20"), null, null);
         if (r.statusCode() != 404) {
-            check(r);
+            check(token, r);
         }
     }
 
@@ -162,7 +164,7 @@ public class HttpGitHubGateway implements GitHubGateway {
         if (r.statusCode() == 422 && r.body().contains("already_exists")) {
             return;
         }
-        check(r);
+        check(token, r);
     }
 
     @Override
@@ -193,31 +195,39 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     @Override
-    public List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName) {
-        List<IssueRef> result = new ArrayList<>();
-        for (JsonNode item : projectItems(token, meta)) {
-            IssueRef ref = openIssueRef(item);
-            if (ref != null && statusName.equals(statusOf(item, meta))) {
-                result.add(ref);
-            }
-        }
-        return result;
-    }
-
-    @Override
-    public Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue) {
-        for (JsonNode item : projectItems(token, meta)) {
+    public List<ProjectItem> projectItems(String token, ProjectMeta meta) {
+        List<ProjectItem> result = new ArrayList<>();
+        for (JsonNode item : paginate(token, baseUrl + projectPath(meta.owner(), meta.number())
+                + "/items?fields=" + meta.statusFieldId() + "&per_page=100")) {
             if (!"Issue".equals(item.path("content_type").asText())) {
                 continue;
             }
             JsonNode content = item.path("content");
             String repo = repoFullNameOf(content);
-            if (repo != null && repo.equalsIgnoreCase(issue.repoFullName())
-                    && content.path("number").asInt() == issue.number()) {
-                return Optional.of(item.path("id").asLong());
+            if (repo == null) {
+                continue;
             }
+            result.add(new ProjectItem(item.path("id").asLong(), ref(repo, content.path("number").asInt()),
+                    "open".equals(content.path("state").asText()), statusOf(item, meta)));
         }
-        return Optional.empty();
+        return result;
+    }
+
+    @Override
+    public List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName) {
+        return projectItems(token, meta).stream()
+                .filter(i -> i.open() && statusName.equals(i.status()))
+                .map(ProjectItem::issue)
+                .toList();
+    }
+
+    @Override
+    public Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue) {
+        IssueRef wanted = ref(issue.repoFullName(), issue.number());
+        return projectItems(token, meta).stream()
+                .filter(i -> i.issue().equals(wanted))
+                .map(ProjectItem::itemId)
+                .findFirst();
     }
 
     @Override
@@ -234,11 +244,6 @@ public class HttpGitHubGateway implements GitHubGateway {
                 Map.of("fields", List.of(field)), null);
     }
 
-    private List<JsonNode> projectItems(String token, ProjectMeta meta) {
-        return paginate(token, baseUrl + projectPath(meta.owner(), meta.number())
-                + "/items?fields=" + meta.statusFieldId() + "&per_page=100");
-    }
-
     private static String projectPath(String owner, int number) {
         return "/users/" + enc(owner) + "/projectsV2/" + number;
     }
@@ -248,18 +253,6 @@ public class HttpGitHubGateway implements GitHubGateway {
         String[] parts = content.path("repository_url").asText("").split("/");
         return parts.length >= 2 && !parts[parts.length - 1].isEmpty()
                 ? parts[parts.length - 2] + "/" + parts[parts.length - 1] : null;
-    }
-
-    private static IssueRef openIssueRef(JsonNode item) {
-        if (!"Issue".equals(item.path("content_type").asText())) {
-            return null;
-        }
-        JsonNode content = item.path("content");
-        String repo = repoFullNameOf(content);
-        if (repo == null || !"open".equals(content.path("state").asText())) {
-            return null;
-        }
-        return ref(repo, content.path("number").asInt());
     }
 
     private static String statusOf(JsonNode item, ProjectMeta meta) {
@@ -276,7 +269,11 @@ public class HttpGitHubGateway implements GitHubGateway {
 
     private static IssueRef ref(String repoFullName, int number) {
         int slash = repoFullName.indexOf('/');
-        return new IssueRef(repoFullName.substring(0, slash), repoFullName.substring(slash + 1), number);
+        if (slash <= 0 || slash == repoFullName.length() - 1) {
+            throw new IllegalArgumentException("Not an owner/repo name: " + repoFullName);
+        }
+        return new IssueRef(repoFullName.substring(0, slash).toLowerCase(Locale.ROOT),
+                repoFullName.substring(slash + 1).toLowerCase(Locale.ROOT), number);
     }
 
     private static String issuePath(IssueRef i) {
@@ -298,9 +295,18 @@ public class HttpGitHubGateway implements GitHubGateway {
     private List<JsonNode> paginate(String token, String firstUrl) {
         List<JsonNode> items = new ArrayList<>();
         String url = firstUrl;
+        int pages = 0;
         while (url != null) {
-            HttpResponse<String> r = exchange(token, "GET", URI.create(url), null, null);
-            for (JsonNode n : json(check(r))) {
+            if (++pages > MAX_PAGES) {
+                throw new IllegalStateException("pagination exceeded " + MAX_PAGES + " pages");
+            }
+            URI uri = URI.create(url);
+            HttpResponse<String> r = exchange(token, "GET", uri, null, null);
+            JsonNode page = json(check(token, r));
+            if (!page.isArray()) {
+                throw new IllegalStateException("expected a JSON array from " + uri.getPath());
+            }
+            for (JsonNode n : page) {
                 items.add(n);
             }
             url = r.headers().firstValue("Link").map(HttpGitHubGateway::nextLink).orElse(null);
@@ -320,7 +326,10 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     private boolean sameOrigin(URI next) {
-        URI base = URI.create(baseUrl);
+        return sameOrigin(URI.create(baseUrl), next);
+    }
+
+    static boolean sameOrigin(URI base, URI next) {
         return base.getScheme().equalsIgnoreCase(next.getScheme() == null ? "" : next.getScheme())
                 && base.getHost().equalsIgnoreCase(next.getHost() == null ? "" : next.getHost())
                 && effectivePort(base) == effectivePort(next);
@@ -336,7 +345,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     private String send(String token, String method, String path, Object body, String accept) {
-        return check(raw(token, method, path, body, accept));
+        return check(token, raw(token, method, path, body, accept));
     }
 
     private HttpResponse<String> raw(String token, String method, String path, Object body, String accept) {
@@ -344,6 +353,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     private static final int MAX_REDIRECTS = 3;
+    private static final int MAX_PAGES = 50;
 
     private HttpResponse<String> exchange(String token, String method, URI uri, Object body, String accept) {
         URI current = uri;
@@ -367,14 +377,32 @@ public class HttpGitHubGateway implements GitHubGateway {
             } catch (IllegalArgumentException e) {
                 throw new IllegalStateException("invalid redirect location");
             }
-            if ("https".equalsIgnoreCase(current.getScheme()) && !"https".equalsIgnoreCase(next.getScheme())) {
-                throw new IllegalStateException("refusing to follow redirect to insecure URL");
-            }
-            if (!sameOrigin(next)) {
-                sendAuth = false;
+            switch (decideRedirect(method, current, next, URI.create(baseUrl))) {
+                case REFUSE_INSECURE -> throw new IllegalStateException("refusing to follow redirect to insecure URL");
+                case REFUSE_CROSS_HOST_METHOD ->
+                        throw new IllegalStateException("refusing to follow cross-host redirect for " + method);
+                case FOLLOW_NO_AUTH -> sendAuth = false;
+                case FOLLOW_WITH_AUTH -> { }
             }
             current = next;
         }
+    }
+
+    enum RedirectDecision { FOLLOW_WITH_AUTH, FOLLOW_NO_AUTH, REFUSE_INSECURE, REFUSE_CROSS_HOST_METHOD }
+
+    /**
+     * What to do with a redirect from {@code current} to {@code next}. Cross-origin (relative to
+     * {@code base}) redirects are followed for GET and HEAD only, and without credentials.
+     */
+    static RedirectDecision decideRedirect(String method, URI current, URI next, URI base) {
+        if ("https".equalsIgnoreCase(current.getScheme()) && !"https".equalsIgnoreCase(next.getScheme())) {
+            return RedirectDecision.REFUSE_INSECURE;
+        }
+        if (sameOrigin(base, next)) {
+            return RedirectDecision.FOLLOW_WITH_AUTH;
+        }
+        return method.equals("GET") || method.equals("HEAD")
+                ? RedirectDecision.FOLLOW_NO_AUTH : RedirectDecision.REFUSE_CROSS_HOST_METHOD;
     }
 
     private HttpResponse<String> exchangeOnce(String token, String method, URI uri, Object body, String accept) {
@@ -402,9 +430,16 @@ public class HttpGitHubGateway implements GitHubGateway {
         }
     }
 
-    private static String check(HttpResponse<String> r) {
+    private static String check(String token, HttpResponse<String> r) {
         if (r.statusCode() / 100 != 2) {
-            throw new GitHubException(r.statusCode(), r.body());
+            String body = r.body() == null ? "" : r.body();
+            if (token != null && !token.isEmpty()) {
+                body = body.replace(token, "[redacted]");
+            }
+            throw new GitHubException(r.statusCode(), body,
+                    r.headers().firstValue("Retry-After").orElse(null),
+                    r.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                    r.headers().firstValue("x-ratelimit-reset").orElse(null));
         }
         return r.body();
     }

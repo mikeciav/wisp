@@ -17,7 +17,8 @@ import java.util.Map;
 
 /**
  * Tiny HTTP stub: queue canned responses per method and path (served in order; an exhausted
- * queue gives 404), and record every request.
+ * queue gives 404), and record every request. A response body may contain {{authorization}}, which
+ * is replaced with the request's own Authorization header (to prove callers never echo it).
  */
 public class StubHttpServer implements AutoCloseable {
 
@@ -54,7 +55,8 @@ public class StubHttpServer implements AutoCloseable {
             if (c == null) {
                 c = new Canned(404, "{\"message\":\"no stub\"}", Map.of());
             }
-            byte[] out = c.body().getBytes(StandardCharsets.UTF_8);
+            String text = c.body().replace("{{authorization}}", headers.getOrDefault("authorization", ""));
+            byte[] out = text.getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().add("Content-Type", "application/json");
             c.headers().forEach((k, v) -> ex.getResponseHeaders().add(k, v));
             ex.sendResponseHeaders(c.status(), out.length == 0 ? -1 : out.length);

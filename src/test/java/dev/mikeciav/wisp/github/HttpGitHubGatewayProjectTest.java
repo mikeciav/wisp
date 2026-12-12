@@ -117,4 +117,85 @@ class HttpGitHubGatewayProjectTest {
                 .hasMessageContaining("Nope");
         assertThat(stub.requests()).isEmpty();
     }
+
+    private static String itemWithFields(long id, String contentType, String repo, int number, String state,
+                                         String fieldsJson) {
+        return "{\"id\":" + id + ",\"content_type\":\"" + contentType + "\",\"content\":{\"number\":" + number
+                + ",\"state\":\"" + state + "\",\"repository_url\":\"https://api.github.com/repos/" + repo + "\"},"
+                + "\"fields\":" + fieldsJson + "}";
+    }
+
+    private static String selectField(long fieldId, String value) {
+        return "{\"id\":" + fieldId + ",\"data_type\":\"single_select\",\"value\":"
+                + (value == null ? "null" : "{\"id\":\"x\",\"name\":{\"raw\":\"" + value + "\"}}") + "}";
+    }
+
+    @Test
+    void projectItemsReadsWholeBoardInOnePassWithAuthOnEveryPage() {
+        String next = stub.baseUrl() + BASE + "/items?fields=" + STATUS_FIELD + "&per_page=100&after=p2";
+        stub.queue("GET", BASE + "/items", 200,
+                "[" + itemWithFields(1, "Issue", "o/r", 1, "open", "[" + selectField(STATUS_FIELD, null) + "]") + ","
+                        + itemWithFields(2, "Issue", "o/r", 2, "open", "[]") + ","
+                        + itemWithFields(3, "PullRequest", "o/r", 3, "open",
+                                "[" + selectField(STATUS_FIELD, "Done") + "]") + ","
+                        + itemWithFields(4, "DraftIssue", "o/r", 0, "open", "[]") + "]",
+                Map.of("Link", "<" + next + ">; rel=\"next\""));
+        stub.queue("GET", BASE + "/items", 200,
+                "[" + itemWithFields(5, "Issue", "Mikeciav/Tower-Defense-POC", 5, "closed",
+                        "[" + selectField(999L, "Ready for Claude") + "," + selectField(STATUS_FIELD, "Done") + "]")
+                        + "," + itemWithFields(6, "Issue", "o/r", 6, "open",
+                        "[" + selectField(999L, "Ready for Claude") + "]") + "]");
+
+        List<GitHubGateway.ProjectItem> items = gh.projectItems(T, META);
+
+        assertThat(items).containsExactly(
+                new GitHubGateway.ProjectItem(1, new IssueRef("o", "r", 1), true, null),
+                new GitHubGateway.ProjectItem(2, new IssueRef("o", "r", 2), true, null),
+                new GitHubGateway.ProjectItem(5, new IssueRef("mikeciav", "tower-defense-poc", 5), false, "Done"),
+                new GitHubGateway.ProjectItem(6, new IssueRef("o", "r", 6), true, null));
+        assertThat(stub.requests()).hasSize(2);
+        assertThat(stub.requests().get(0).header("Authorization")).isEqualTo("Bearer " + T);
+        assertThat(stub.requests().get(1).header("Authorization")).isEqualTo("Bearer " + T);
+        assertThat(stub.requests().get(1).rawQuery()).contains("fields=" + STATUS_FIELD).contains("after=p2");
+    }
+
+    @Test
+    void statusIgnoresOtherSingleSelectFieldWithSameValue() {
+        stub.queue("GET", BASE + "/items", 200, "["
+                + itemWithFields(1, "Issue", "o/r", 1, "open",
+                        "[" + selectField(999L, "Ready for Claude") + "," + selectField(STATUS_FIELD, "Done") + "]")
+                + "," + itemWithFields(2, "Issue", "o/r", 2, "open",
+                        "[" + selectField(999L, "Ready for Claude") + "," + selectField(STATUS_FIELD, "Ready for Claude") + "]")
+                + "]");
+        assertThat(gh.projectIssuesWithStatus(T, META, "Ready for Claude"))
+                .containsExactly(new IssueRef("o", "r", 2));
+    }
+
+    @Test
+    void eachFilterCostsExactlyOneBoardPass() {
+        stub.queue("GET", BASE + "/items", 200, "[" + item(1, "Issue", "o/r", 1, "open", "Done") + "]");
+        stub.queue("GET", BASE + "/items", 200, "[" + item(1, "Issue", "o/r", 1, "open", "Done") + "]");
+        gh.projectIssuesWithStatus(T, META, "Done");
+        assertThat(stub.requests()).hasSize(1);
+        gh.projectItemId(T, META, new IssueRef("o", "r", 1));
+        assertThat(stub.requests()).hasSize(2);
+    }
+
+    @Test
+    void projectAndLabelPathsYieldEqualRefsForMixedCaseRepo() {
+        stub.queue("GET", BASE + "/items", 200,
+                "[" + item(1, "Issue", "Mikeciav/Tower-Defense-POC", 3, "open", "Ready for Claude") + "]");
+        stub.queue("GET", "/repos/Mikeciav/Tower-Defense-POC/issues", 200, "[{\"number\":3}]");
+        IssueRef fromProject = gh.projectIssuesWithStatus(T, META, "Ready for Claude").get(0);
+        IssueRef fromLabel = gh.openIssuesWithLabel(T, "Mikeciav/Tower-Defense-POC", "claude:auto").get(0);
+        assertThat(fromProject).isEqualTo(fromLabel).isEqualTo(new IssueRef("mikeciav", "tower-defense-poc", 3));
+        assertThat(fromProject.workflowId()).isEqualTo(fromLabel.workflowId());
+    }
+
+    @Test
+    void mixedCaseRepositoryUrlYieldsLowercaseIssueRef() {
+        stub.queue("GET", BASE + "/items", 200, "[" + item(9, "Issue", "MikeCiav/Some-REPO", 4, "open", "Done") + "]");
+        assertThat(gh.projectItems(T, META)).extracting(GitHubGateway.ProjectItem::issue)
+                .containsExactly(new IssueRef("mikeciav", "some-repo", 4));
+    }
 }

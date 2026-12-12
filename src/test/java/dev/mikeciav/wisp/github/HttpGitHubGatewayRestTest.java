@@ -9,6 +9,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -46,13 +47,62 @@ class HttpGitHubGatewayRestTest {
     }
 
     @Test
-    void errorCarriesStatusAndNoToken() {
-        stub.queue("GET", "/repos/o/r", 500, "{\"message\":\"boom\"}");
+    void errorMessageNeverEchoesTokenEvenWhenServerDoes() {
+        stub.queue("GET", "/repos/o/r", 500, "{\"message\":\"bad credentials: {{authorization}}\"}");
         assertThatThrownBy(() -> gh.defaultBranch(T, "o/r"))
                 .isInstanceOfSatisfying(GitHubException.class, e -> {
                     assertThat(e.status()).isEqualTo(500);
-                    assertThat(e.getMessage()).doesNotContain(T);
+                    assertThat(e.getMessage()).doesNotContain(T).contains("[redacted]");
+                    assertThat(e.body()).doesNotContain(T);
                 });
+    }
+
+    @Test
+    void connectionFailureNeverMentionsTokenInMessageOrCauseChain() {
+        String dead;
+        try (StubHttpServer s = new StubHttpServer()) {
+            dead = s.baseUrl();
+        }
+        HttpGitHubGateway offline = new HttpGitHubGateway(dead);
+        assertThatThrownBy(() -> offline.defaultBranch(T, "o/r"))
+                .isInstanceOfSatisfying(IllegalStateException.class, e -> {
+                    for (Throwable t = e; t != null; t = t.getCause()) {
+                        assertThat(String.valueOf(t.getMessage())).doesNotContain(T);
+                    }
+                });
+    }
+
+    @Test
+    void errorMessageTruncatesBodyButKeepsItWhole() {
+        String big = "x".repeat(5000);
+        stub.queue("GET", "/repos/o/r", 502, big);
+        assertThatThrownBy(() -> gh.defaultBranch(T, "o/r"))
+                .isInstanceOfSatisfying(GitHubException.class, e -> {
+                    assertThat(e.body()).hasSize(5000);
+                    assertThat(e.getMessage()).hasSizeLessThan(560).startsWith("GitHub returned 502: xxx");
+                });
+    }
+
+    @Test
+    void errorKeepsRateLimitHeaders() {
+        stub.queue("GET", "/repos/o/r", 403, "{}", Map.of("Retry-After", "60", "x-ratelimit-remaining", "0",
+                "x-ratelimit-reset", "1800000000"));
+        assertThatThrownBy(() -> gh.defaultBranch(T, "o/r"))
+                .isInstanceOfSatisfying(GitHubException.class, e -> {
+                    assertThat(e.retryAfter()).isEqualTo("60");
+                    assertThat(e.rateLimitRemaining()).isEqualTo("0");
+                    assertThat(e.rateLimitReset()).isEqualTo("1800000000");
+                    assertThat(e.isRateLimited()).isTrue();
+                });
+    }
+
+    @Test
+    void isRateLimitedOnlyFor429OrExhausted403() {
+        assertThat(new GitHubException(429, "", null, null, null).isRateLimited()).isTrue();
+        assertThat(new GitHubException(403, "", null, "0", null).isRateLimited()).isTrue();
+        assertThat(new GitHubException(403, "", null, "12", null).isRateLimited()).isFalse();
+        assertThat(new GitHubException(403, "").isRateLimited()).isFalse();
+        assertThat(new GitHubException(500, "", null, "0", null).isRateLimited()).isFalse();
     }
 
     @Test
@@ -231,5 +281,139 @@ class HttpGitHubGatewayRestTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("too many redirects");
         assertThat(stub.requests()).hasSize(4);
+    }
+
+    // ---- casing ----
+
+    @Test
+    void labelSearchRefIsLowercasedFromMixedCaseRepoName() {
+        stub.queue("GET", "/repos/Mikeciav/Tower-Defense-POC/issues", 200, "[{\"number\":3}]");
+        assertThat(gh.openIssuesWithLabel(T, "Mikeciav/Tower-Defense-POC", "claude:auto"))
+                .containsExactly(new IssueRef("mikeciav", "tower-defense-poc", 3));
+    }
+
+    @Test
+    void blockedByLowercasesMixedCaseRepositoryUrl() {
+        stub.queue("GET", "/repos/o/r/issues/7/dependencies/blocked_by", 200,
+                "[{\"number\":4,\"state\":\"open\",\"repository_url\":\"https://api.github.com/repos/Mikeciav/Tower-Defense-POC\"}]");
+        assertThat(gh.blockedBy(T, ISSUE)).extracting(Blocker::issue)
+                .containsExactly(new IssueRef("mikeciav", "tower-defense-poc", 4));
+    }
+
+    @Test
+    void repoNameWithoutSlashIsRejectedClearly() {
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "noslash", "x"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("owner/repo");
+    }
+
+    // ---- pagination guards ----
+
+    @Test
+    void paginationStopsAfterFiftyPages() {
+        String self = "<" + stub.baseUrl() + "/repos/o/r/issues?page=2>; rel=\"next\"";
+        for (int i = 0; i < 60; i++) {
+            stub.queue("GET", "/repos/o/r/issues", 200, "[]", Map.of("Link", self));
+        }
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "o/r", "x"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("pagination exceeded 50 pages");
+        assertThat(stub.requests()).hasSize(50);
+    }
+
+    @Test
+    void nonArrayListBodyThrows() {
+        stub.queue("GET", "/repos/o/r/issues", 200, "{\"message\":\"oops\"}");
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "o/r", "x"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("expected a JSON array from /repos/o/r/issues");
+    }
+
+    @Test
+    void paginationRefusesLinkToSameHostOtherPort() {
+        URI base = URI.create(stub.baseUrl());
+        String other = "http://" + base.getHost() + ":" + (base.getPort() + 1) + "/repos/o/r/issues?page=2";
+        stub.queue("GET", "/repos/o/r/issues", 200, "[]", Map.of("Link", "<" + other + ">; rel=\"next\""));
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "o/r", "x"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("refusing to follow pagination link to another host");
+        assertThat(stub.requests()).hasSize(1);
+    }
+
+    @Test
+    void paginationRefusesLinkWithOtherScheme() {
+        URI base = URI.create(stub.baseUrl());
+        String other = "https://" + base.getHost() + ":" + base.getPort() + "/repos/o/r/issues?page=2";
+        stub.queue("GET", "/repos/o/r/issues", 200, "[]", Map.of("Link", "<" + other + ">; rel=\"next\""));
+        assertThatThrownBy(() -> gh.openIssuesWithLabel(T, "o/r", "x"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("refusing to follow pagination link to another host");
+        assertThat(stub.requests()).hasSize(1);
+    }
+
+    // ---- redirects ----
+
+    @Test
+    void crossHostRedirectOfPostIsRefusedAndNothingIsSent() {
+        try (StubHttpServer other = new StubHttpServer()) {
+            other.queue("POST", "/steal", 201, "{\"id\":1}");
+            stub.queue("POST", "/repos/o/r/issues/7/comments", 307, "", Map.of("Location", other.baseUrl() + "/steal"));
+            assertThatThrownBy(() -> gh.postComment(T, ISSUE, "secret text"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("refusing to follow cross-host redirect for POST");
+            assertThat(other.requests()).isEmpty();
+        }
+    }
+
+    @Test
+    void sameOriginRedirectOfPostStillFollowedWithAuth() {
+        stub.queue("POST", "/repos/o/r/issues/7/comments", 307, "", Map.of("Location", stub.baseUrl() + "/repos/o/r2/issues/7/comments"));
+        stub.queue("POST", "/repos/o/r2/issues/7/comments", 201, "{\"id\":5}");
+        assertThat(gh.postComment(T, ISSUE, "hi")).isEqualTo(5L);
+        assertThat(stub.lastRequest().header("Authorization")).isEqualTo("Bearer " + T);
+        assertThat(stub.lastRequest().body()).contains("hi");
+    }
+
+    @Test
+    void secondHopBackToOriginalHostKeepsAuthorizationDropped() {
+        try (StubHttpServer other = new StubHttpServer()) {
+            stub.queue("GET", "/repos/o/r/contents/c.txt", 302, "", Map.of("Location", other.baseUrl() + "/hop"));
+            other.queue("GET", "/hop", 302, "", Map.of("Location", stub.baseUrl() + "/back"));
+            stub.queue("GET", "/back", 200, "home again");
+            assertThat(gh.fileContent(T, "o/r", "c.txt")).contains("home again");
+            assertThat(stub.requests()).hasSize(2);
+            assertThat(stub.requests().get(0).header("Authorization")).isEqualTo("Bearer " + T);
+            assertThat(stub.requests().get(1).path()).isEqualTo("/back");
+            assertThat(stub.requests().get(1).header("Authorization")).isNull();
+        }
+    }
+
+    @Test
+    void redirectDecisionRefusesHttpsToHttp() {
+        URI base = URI.create("https://api.github.com");
+        URI cur = URI.create("https://api.github.com/a");
+        assertThat(HttpGitHubGateway.decideRedirect("GET", cur, URI.create("http://api.github.com/b"), base))
+                .isEqualTo(HttpGitHubGateway.RedirectDecision.REFUSE_INSECURE);
+        assertThat(HttpGitHubGateway.decideRedirect("GET", cur, URI.create("http://evil.example/b"), base))
+                .isEqualTo(HttpGitHubGateway.RedirectDecision.REFUSE_INSECURE);
+    }
+
+    @Test
+    void redirectDecisionByOriginAndMethod() {
+        URI base = URI.create("https://api.github.com");
+        URI cur = URI.create("https://api.github.com/a");
+        URI same = URI.create("https://api.github.com:443/b");
+        URI foreign = URI.create("https://objects.example/b");
+        URI otherPort = URI.create("https://api.github.com:8443/b");
+        assertThat(HttpGitHubGateway.decideRedirect("POST", cur, same, base))
+                .isEqualTo(HttpGitHubGateway.RedirectDecision.FOLLOW_WITH_AUTH);
+        assertThat(HttpGitHubGateway.decideRedirect("GET", cur, foreign, base))
+                .isEqualTo(HttpGitHubGateway.RedirectDecision.FOLLOW_NO_AUTH);
+        assertThat(HttpGitHubGateway.decideRedirect("HEAD", cur, otherPort, base))
+                .isEqualTo(HttpGitHubGateway.RedirectDecision.FOLLOW_NO_AUTH);
+        for (String m : List.of("POST", "PATCH", "PUT", "DELETE")) {
+            assertThat(HttpGitHubGateway.decideRedirect(m, cur, foreign, base))
+                    .isEqualTo(HttpGitHubGateway.RedirectDecision.REFUSE_CROSS_HOST_METHOD);
+        }
     }
 }

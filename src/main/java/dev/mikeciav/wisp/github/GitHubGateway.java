@@ -13,6 +13,12 @@ public interface GitHubGateway {
 
     record Issue(IssueRef ref, String title, String body, boolean open, Set<String> labels) {}
 
+    /**
+     * One card on the board. {@code issue} is lowercased like every ref the gateway builds;
+     * {@code status} is null when the Status field is unset.
+     */
+    record ProjectItem(long itemId, IssueRef issue, boolean open, String status) {}
+
     String viewerLogin(String token);
 
     String defaultBranch(String token, String repoFullName);
@@ -42,10 +48,17 @@ public interface GitHubGateway {
     /** Looks up the Status field and its options on a user-owned Projects v2 board (REST). */
     ProjectMeta projectMeta(String token, String owner, int number, String statusField);
 
-    /** Open issues on the board whose Status is {@code statusName}; drafts and PRs are skipped. */
+    /**
+     * Every Issue item on the board (drafts and PRs are skipped), in one pass over the board.
+     * Callers should fetch this once per poll and reuse it: each call pages the whole board.
+     * {@link #projectIssuesWithStatus} and {@link #projectItemId} are filters over it and each cost one pass.
+     */
+    List<ProjectItem> projectItems(String token, ProjectMeta meta);
+
+    /** Open issues on the board whose Status is {@code statusName}; drafts and PRs are skipped. One board pass. */
     List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName);
 
-    /** The board item ID for an issue, or empty if the issue is not on the board. */
+    /** The board item ID for an issue, or empty if the issue is not on the board. One board pass. */
     Optional<Long> projectItemId(String token, ProjectMeta meta, IssueRef issue);
 
     /** Sets the item's Status to {@code statusName}. */
