@@ -1,0 +1,16 @@
+spring:
+  main:
+    keep-alive: true            # keeps the JVM up until the workers do (Task 15)
+wisp:
+  self-check:
+    enabled: true
+  accounts:
+    mike:
+      github-token-file: /run/secrets/mike_github_pat
+      claude-token-file: /run/secrets/mike_claude_token
+      ntfy-topic: wisp-mike
+      repos:
+        - mikeciav/wisp
+      project:                  # read-only for the smoke test
+        owner: mikeciav
+        number: 1

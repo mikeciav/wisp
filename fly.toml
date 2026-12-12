@@ -1,0 +1,22 @@
+app = "wisp-ap"
+primary_region = "iad"
+
+# No [http_service]: Wisp has no inbound traffic.
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[env]
+  SPRING_PROFILES_ACTIVE = "fly"
+  SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"
+
+# Fly secrets mounted as files, so the token-file design is unchanged.
+[[files]]
+  guest_path = "/run/secrets/mike_github_pat"
+  secret_name = "MIKE_GITHUB_PAT"
+
+[[files]]
+  guest_path = "/run/secrets/mike_claude_token"
+  secret_name = "MIKE_CLAUDE_TOKEN"
