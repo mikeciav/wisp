@@ -48,7 +48,7 @@ class AgentActivitiesImplTest {
 
     private AgentActivities activities(String fake, Duration sigintGrace, Duration heartbeatTimeout) throws IOException {
         support = new AgentTestSupport(tmp, fake);
-        env.registerActivitiesImplementations(new AgentActivitiesImpl(support.runner(sigintGrace), support.accounts));
+        env.registerActivitiesImplementations(new AgentActivitiesImpl(support.runner(sigintGrace), support.accounts, support.props));
         env.setActivityHeartbeatListener(Long.class, details -> heartbeats.incrementAndGet());
         return env.newActivityStub(AgentActivities.class, ActivityOptions.newBuilder()
                 .setStartToCloseTimeout(Duration.ofMinutes(1))
@@ -280,5 +280,92 @@ class AgentActivitiesImplTest {
 
         assertThat(out.status()).isEqualTo(AgentStatus.BLOCKED);
         assertThat(AgentTestSupport.deadWithin5s(support.worktree.resolve("orphan.pid"))).isTrue();
+    }
+
+    private Path streamLog(String... lines) throws IOException {
+        Path log = tmp.resolve("stream.jsonl");
+        Files.write(log, java.util.List.of(lines));
+        return log;
+    }
+
+    private static String edit(String tool, String file) {
+        return "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"" + tool
+                + "\",\"input\":{\"file_path\":\"" + file + "\"}}]}}";
+    }
+
+    private static String say(String text) {
+        return "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}}";
+    }
+
+    @Test
+    void setupFailureThrowsWithTail() throws IOException {
+        AgentActivities agent = activities("done.sh");
+
+        assertThatThrownBy(() -> agent.runSetup("mike", support.worktree.toString(),
+                "echo installing; echo boom >&2; echo token=" + AgentTestSupport.CLAUDE_TOKEN + "; exit 3"))
+                .satisfies(t -> {
+                    ApplicationFailure f = applicationFailure(t);
+                    assertThat(f.getType()).isEqualTo("SetupFailed");
+                    assertThat(f.isNonRetryable()).isTrue();
+                    assertThat(f.getOriginalMessage()).contains("code 3", "installing", "boom")
+                            .doesNotContain(AgentTestSupport.CLAUDE_TOKEN);
+                });
+    }
+
+    @Test
+    void setupEnvHasNoResultPath() throws IOException {
+        AgentActivities agent = activities("done.sh");
+
+        agent.runSetup("mike", support.worktree.toString(), "env > setup-env.txt");
+
+        assertThat(Files.readString(support.worktree.resolve("setup-env.txt")))
+                .doesNotContain("WISP_RESULT")
+                .contains("DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_OAUTH_TOKEN=" + AgentTestSupport.CLAUDE_TOKEN);
+    }
+
+    @Test
+    void summarizeFallsBackToStreamLog() throws IOException {
+        AgentActivities agent = activities("resume-fails.sh");
+        Path log = streamLog(edit("Edit", support.worktree.resolve("src/A.java").toString()),
+                edit("Write", "/elsewhere/b.txt"), edit("Edit", support.worktree.resolve("src/A.java").toString()),
+                edit("Read", "/ignored.txt"), say("one"), say("two"), say("three"), say("four"), say("five"), say("six"));
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", log.toString());
+
+        assertThat(out).contains("`src/A.java`", "`/elsewhere/b.txt`", "six", "two").doesNotContain("ignored", "one");
+        assertThat(out.indexOf("src/A.java")).isEqualTo(out.lastIndexOf("src/A.java"));
+    }
+
+    @Test
+    void summarizeUsesResumeResult() throws IOException {
+        AgentActivities agent = activities("resume-ok.sh");
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", null);
+
+        assertThat(out).isEqualTo("Added the retry flag; tests remain.");
+        assertThat(Files.readAllLines(support.worktree.resolve("args.txt")))
+                .containsExactly("--resume", "sess-1", "-p", "--max-turns", "1", "--output-format", "json");
+        assertThat(Files.readString(support.worktree.resolve("stdin.txt"))).contains("Summarize this session");
+    }
+
+    @Test
+    void summarizeWithoutSessionOrLogNeverThrows() throws IOException {
+        AgentActivities agent = activities("resume-ok.sh");
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), " ", tmp.resolve("missing.jsonl").toString());
+
+        assertThat(out).isEqualTo(AgentActivitiesImpl.GENERIC_FALLBACK);
+        assertThat(support.worktree.resolve("args.txt")).doesNotExist();
+    }
+
+    @Test
+    void summarizeFallbackIsRedacted() throws IOException {
+        AgentActivities agent = activities("resume-fails.sh");
+        Path log = streamLog(say("saw " + AgentTestSupport.CLAUDE_TOKEN + " in env"),
+                edit("Write", "/x/" + AgentTestSupport.GITHUB_TOKEN));
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", log.toString());
+
+        assertThat(out).contains("saw ***").doesNotContain(AgentTestSupport.CLAUDE_TOKEN, AgentTestSupport.GITHUB_TOKEN);
     }
 }
