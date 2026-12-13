@@ -69,6 +69,16 @@ public final class ActivityStubs {
                 .build();
     }
 
+    /**
+     * {@link #patientGitHubOptions} that, on cancel, wait for the call to finish. For adding
+     * {@code claude:paused}: a hand-back after a cancel removes the label, and must not race a late add.
+     */
+    static ActivityOptions patientGitHubWaitOptions() {
+        return ActivityOptions.newBuilder(patientGitHubOptions())
+                .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
+                .build();
+    }
+
     static ActivityOptions shortOptions() {
         return ActivityOptions.newBuilder()
                 .setStartToCloseTimeout(Duration.ofMinutes(1))
@@ -110,10 +120,16 @@ public final class ActivityStubs {
                 .build();
     }
 
-    static ActivityOptions summarizeOptions() {
+    /**
+     * The summary resumes the Claude session in the worktree, so on cancel it waits until the activity has
+     * killed {@code claude}, like {@link #runAgentOptions}; the heartbeat is what delivers the cancel.
+     */
+    static ActivityOptions summarizeOptions(Duration heartbeatTimeout) {
         return ActivityOptions.newBuilder()
                 .setTaskQueue(AGENT_QUEUE)
                 .setStartToCloseTimeout(SUMMARY_TIMEOUT)
+                .setHeartbeatTimeout(heartbeatTimeout)
+                .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
                 .setRetryOptions(retry(1))
                 .build();
     }
@@ -125,6 +141,11 @@ public final class ActivityStubs {
     /** See {@link #patientGitHubOptions}. */
     public static GitHubActivities patientGitHub() {
         return Workflow.newActivityStub(GitHubActivities.class, patientGitHubOptions());
+    }
+
+    /** See {@link #patientGitHubWaitOptions}. */
+    public static GitHubActivities patientGitHubWaitingOnCancel() {
+        return Workflow.newActivityStub(GitHubActivities.class, patientGitHubWaitOptions());
     }
 
     public static GitActivities git() {
@@ -147,8 +168,8 @@ public final class ActivityStubs {
         return Workflow.newActivityStub(AgentActivities.class, runSetupOptions(runTimeout, heartbeatTimeout));
     }
 
-    public static AgentActivities summarize() {
-        return Workflow.newActivityStub(AgentActivities.class, summarizeOptions());
+    public static AgentActivities summarize(Duration heartbeatTimeout) {
+        return Workflow.newActivityStub(AgentActivities.class, summarizeOptions(heartbeatTimeout));
     }
 
     private static RetryOptions retry(int maxAttempts, String... nonRetryable) {
