@@ -50,6 +50,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -243,6 +244,56 @@ class IssueWorkflowPauseTest {
         verify(gitHub, never()).stillPaused(any(), any(), any());
         verify(git, times(1)).removeWorkspace(WS);
         verify(agent, times(1)).runAgent(any());
+    }
+
+    @Test
+    void fallbackWaitDoublesUpToFourHours() {
+        assertThat(IssueWorkflowImpl.fallbackWait(1)).isEqualTo(Duration.ofMinutes(30));
+        assertThat(IssueWorkflowImpl.fallbackWait(2)).isEqualTo(Duration.ofHours(1));
+        assertThat(IssueWorkflowImpl.fallbackWait(3)).isEqualTo(Duration.ofHours(2));
+        assertThat(IssueWorkflowImpl.fallbackWait(4)).isEqualTo(Duration.ofHours(4));
+        assertThat(IssueWorkflowImpl.fallbackWait(5)).isEqualTo(Duration.ofHours(4));
+        assertThat(IssueWorkflowImpl.fallbackWait(40)).isEqualTo(Duration.ofHours(4));
+    }
+
+    @Test
+    void pausesWithoutResetTimeBackOff() {
+        List<Long> runsAt = new CopyOnWriteArrayList<>();
+        when(agent.runAgent(any())).thenAnswer(inv -> {
+            runsAt.add(env.currentTimeMillis());
+            return runsAt.size() <= IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES ? paused(null) : done();
+        });
+        when(git.commitAll(WS.path(), "Add retry with backoff")).thenReturn(true);
+
+        assertThat(run(0, true)).isEqualTo(IssueResult.PR_OPENED);
+
+        assertThat(runsAt).hasSize(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1);
+        List<Duration> waits = List.of(Duration.ofMinutes(30), Duration.ofHours(1), Duration.ofHours(2),
+                Duration.ofHours(4), Duration.ofHours(4));
+        for (int i = 0; i < waits.size(); i++) {
+            Duration expected = waits.get(i).plus(IssueWorkflowImpl.RESUME_MARGIN);
+            Duration gap = Duration.ofMillis(runsAt.get(i + 1) - runsAt.get(i));
+            assertThat(gap).as("wait after pause %d", i + 1)
+                    .isBetween(expected, expected.plus(Duration.ofMinutes(1)));
+        }
+    }
+
+    @Test
+    void sixthPauseInARowHandsBack() {
+        when(agent.runAgent(any())).thenReturn(paused(null));
+
+        assertThat(run(0, true)).isEqualTo(IssueResult.HANDED_BACK);
+
+        verify(agent, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1)).runAgent(any());
+        verify(agent, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES))
+                .summarizeProgress(any(), any(), any(), any());
+        verify(git, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).push(any(), any());
+        verify(gitHub, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).setPaused(ISSUE, ACCOUNT, true);
+        verify(gitHub, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).setPaused(ISSUE, ACCOUNT, false);
+        assertThat(postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of())))
+                .isEqualTo("Paused 6 times in a row at the usage limit.\n\nThe work is on branch wisp/issue-7.");
+        verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        verify(git, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1)).removeWorkspace(any());
     }
 
     private static void awaitLatch(CountDownLatch latch) {

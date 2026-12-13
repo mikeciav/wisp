@@ -47,12 +47,20 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     static final String CANCELLED = "The run was cancelled.";
     /** How long after the usage reset a paused run resumes, so the reset has surely landed. */
     static final Duration RESUME_MARGIN = Duration.ofMinutes(2);
+    /** A run that pauses more often than this in a row is handed back instead of pausing again. */
+    static final int MAX_CONSECUTIVE_PAUSES = 5;
+    static final String TOO_MANY_PAUSES =
+            "Paused " + (MAX_CONSECUTIVE_PAUSES + 1) + " times in a row at the usage limit.";
+    /** The wait after the first pause whose run reported no reset time; it doubles with each pause after it. */
+    static final Duration FALLBACK_WAIT = Duration.ofMinutes(30);
+    static final Duration MAX_FALLBACK_WAIT = Duration.ofHours(4);
 
     private final GitHubActivities gitHub = ActivityStubs.gitHub();
     private final GitActivities git = ActivityStubs.git();
     private final UsageActivities usage = ActivityStubs.usage();
     private final NotifyActivities notifier = ActivityStubs.notifier();
     private final GitHubActivities patientGitHub = ActivityStubs.patientGitHub();
+    private final GitHubActivities patientGitHubWaitingOnCancel = ActivityStubs.patientGitHubWaitingOnCancel();
 
     private IssueWorkflowInput input;
     private IssueRef issue;
@@ -102,6 +110,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
             }
 
             String pauseSummary = null;
+            int pauses = 0;
             while (true) {
                 waitForUsage();
 
@@ -132,7 +141,12 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                         return blocked(outcome, context);
                     }
                     case PAUSED -> {
-                        Instant resetsAt = resetsAt(outcome);
+                        pauses++;
+                        if (pauses > MAX_CONSECUTIVE_PAUSES) {
+                            return infraHandBack(TOO_MANY_PAUSES + (pushedBranch == null ? ""
+                                    : "\n\nThe work is on branch " + pushedBranch + "."));
+                        }
+                        Instant resetsAt = resetsAt(outcome, pauses);
                         pauseSummary = pause(outcome, resetsAt);
                         IssueResult ended = waitForReset(resetsAt);
                         if (ended != null) {
@@ -177,10 +191,24 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         }
     }
 
-    /** When the usage window resets; half an hour from now when the run didn't say. */
-    private static Instant resetsAt(AgentOutcome outcome) {
-        return outcome.resumeAt() != null ? outcome.resumeAt()
-                : Instant.ofEpochMilli(Workflow.currentTimeMillis()).plus(Duration.ofMinutes(30));
+    /**
+     * When the usage window resets. When the run didn't say, a guess from now that doubles with each pause in this
+     * workflow: 30m, 1h, 2h, then 4h at most.
+     */
+    private static Instant resetsAt(AgentOutcome outcome, int pauses) {
+        if (outcome.resumeAt() != null) {
+            return outcome.resumeAt();
+        }
+        return Instant.ofEpochMilli(Workflow.currentTimeMillis()).plus(fallbackWait(pauses));
+    }
+
+    /** {@link #FALLBACK_WAIT} doubled for each pause after the first, capped at {@link #MAX_FALLBACK_WAIT}. */
+    static Duration fallbackWait(int pauses) {
+        Duration wait = FALLBACK_WAIT;
+        for (int i = 1; i < pauses && wait.compareTo(MAX_FALLBACK_WAIT) < 0; i++) {
+            wait = wait.multipliedBy(2);
+        }
+        return wait.compareTo(MAX_FALLBACK_WAIT) < 0 ? wait : MAX_FALLBACK_WAIT;
     }
 
     /**
@@ -191,8 +219,8 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     private String pause(AgentOutcome outcome, Instant resetsAt) {
         phase(SearchAttrs.PAUSING);
         step = "summarizing the paused run";
-        String summary = ActivityStubs.summarize().summarizeProgress(account, workspace.path(),
-                outcome.sessionId(), outcome.streamLogPath());
+        String summary = ActivityStubs.summarize(input.heartbeatTimeout()).summarizeProgress(account,
+                workspace.path(), outcome.sessionId(), outcome.streamLogPath());
 
         step = "committing the paused work";
         git.commitAll(workspace.path(), "WIP: paused at usage limit");
@@ -224,7 +252,8 @@ public class IssueWorkflowImpl implements IssueWorkflow {
 
         step = "labelling the issue paused";
         pausedLabel = true;
-        patientGitHub.setPaused(issue, account, true);
+        // Waits out a cancel, so the hand-back's label removal can't be overtaken by a late add.
+        patientGitHubWaitingOnCancel.setPaused(issue, account, true);
         notifyQuietly("Paused at usage limit", issue.repoFullName() + "#" + issue.number() + " paused until "
                 + resetsAt + ".", issueUrl());
         removeWorkspaceQuietly();

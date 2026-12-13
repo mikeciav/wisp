@@ -61,7 +61,21 @@ class ActivityStubsTest {
     void gitAndSummaryOptions() {
         assertThat(ActivityStubs.gitOptions().getStartToCloseTimeout()).isEqualTo(Duration.ofMinutes(10));
         assertThat(ActivityStubs.gitOptions().getRetryOptions().getMaximumAttempts()).isEqualTo(3);
-        assertThat(ActivityStubs.summarizeOptions().getStartToCloseTimeout()).isEqualTo(Duration.ofMinutes(10));
-        assertThat(ActivityStubs.summarizeOptions().getRetryOptions().getMaximumAttempts()).isEqualTo(1);
+        ActivityOptions summary = ActivityStubs.summarizeOptions(Duration.ofMinutes(2));
+        assertThat(summary.getStartToCloseTimeout()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(summary.getRetryOptions().getMaximumAttempts()).isEqualTo(1);
+        assertThat(summary.getHeartbeatTimeout()).isEqualTo(Duration.ofMinutes(2));
+        assertThat(summary.getCancellationType()).isEqualTo(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED);
+        assertThat(summary.getTaskQueue()).isEqualTo(ActivityStubs.AGENT_QUEUE);
+    }
+
+    @Test
+    void patientWaitOptionsArePatientAndWaitOnCancel() {
+        ActivityOptions patient = ActivityStubs.patientGitHubOptions();
+        ActivityOptions waiting = ActivityStubs.patientGitHubWaitOptions();
+        assertThat(waiting.getCancellationType()).isEqualTo(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED);
+        assertThat(waiting.getRetryOptions()).isEqualTo(patient.getRetryOptions());
+        assertThat(waiting.getScheduleToCloseTimeout()).isEqualTo(patient.getScheduleToCloseTimeout());
+        assertThat(waiting.getStartToCloseTimeout()).isEqualTo(patient.getStartToCloseTimeout());
     }
 }
