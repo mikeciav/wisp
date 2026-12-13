@@ -30,13 +30,15 @@ class PayloadRoundTripTest {
         IssueRef ref = new IssueRef("o", "r", 7);
         Candidate candidate = new Candidate(ref, "mike", Set.of(TriggerSignal.PROJECT, TriggerSignal.LABEL));
         IssueComment comment = new IssueComment(1L, "mike", "hi", t);
-        Blocker blocker = new Blocker(new IssueRef("o", "r", 3), false, "not_planned");
+        Blocker blocker = new Blocker(new IssueRef("o", "r", 3), false, "not_planned", "t", "b");
+        ClosedBlocker closed = new ClosedBlocker(blocker, List.of(comment));
 
         roundTrip(ref);
         roundTrip(candidate);
         roundTrip(comment);
         roundTrip(blocker);
-        roundTrip(new IssueContext(ref, "title", "body", List.of(comment), List.of(blocker), "paused"));
+        roundTrip(closed);
+        roundTrip(new IssueContext(ref, "title", "body", List.of(comment), List.of(closed), "paused"));
         roundTrip(new RepoConfig("make setup", true));
         roundTrip(new Workspace("/w", "wisp/issue-7", "main", true));
         roundTrip(new AgentRequest("mike", "/w", "prompt", 0.9));
@@ -64,7 +66,7 @@ class PayloadRoundTripTest {
         IssueRef ref = new IssueRef("o", "r", 7);
         var ctx = new IssueContext(ref, "t", "b", null, null, null);
         assertThat(ctx.trustedComments()).isEmpty();
-        assertThat(ctx.notPlannedBlockers()).isEmpty();
+        assertThat(ctx.closedBlockers()).isEmpty();
         var src = new java.util.ArrayList<>(List.of(ref));
         var el = new Eligibility(Eligibility.Kind.BLOCKED, src, 1);
         src.clear();

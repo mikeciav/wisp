@@ -8,6 +8,7 @@ import dev.mikeciav.wisp.github.GitHubGateway.Issue;
 import dev.mikeciav.wisp.github.GitHubGateway.ProjectItem;
 import dev.mikeciav.wisp.github.GitHubGateway.PullRequest;
 import dev.mikeciav.wisp.model.Blocker;
+import dev.mikeciav.wisp.model.ClosedBlocker;
 import dev.mikeciav.wisp.model.Candidate;
 import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueComment;
@@ -208,8 +209,10 @@ public class GitHubActivitiesImpl implements GitHubActivities {
             for (IssueRef blocker : blockers) {
                 String key = refText(blocker);
                 if (alreadyPosted.add(key)) {
+                    String shown = blocker.repoFullName().equalsIgnoreCase(issue.repoFullName())
+                            ? "#" + blocker.number() : key;
                     post(token, issue, new Marker(MarkerType.WAITING_ON, Map.of("blocker", key)),
-                            "Waiting on " + key + ". Work on this issue starts once it is closed.");
+                            "Waiting on " + shown + ". Work on this issue starts once it is closed.");
                 }
             }
         });
@@ -337,11 +340,27 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                     .filter(cm -> cm.authorLogin() != null
                             && hasWriteAccess(token, issue.repoFullName(), cm.authorLogin()))
                     .toList();
-            List<Blocker> notPlanned = gh.blockedBy(token, issue).stream()
-                    .filter(b -> !b.open() && "not_planned".equals(b.stateReason()))
+            List<ClosedBlocker> closed = gh.blockedBy(token, issue).stream()
+                    .filter(b -> !b.open())
+                    .map(b -> new ClosedBlocker(b, trustedBlockerComments(token, b)))
                     .toList();
-            return new IssueContext(issue, current.title(), current.body(), trusted, notPlanned, pauseSummary);
+            return new IssueContext(issue, current.title(), current.body(), trusted, closed, pauseSummary);
         });
+    }
+
+    /** A blocker in a repo the account cannot read still shows up, just without comments. */
+    private List<IssueComment> trustedBlockerComments(String token, Blocker blocker) {
+        String repo = blocker.issue().repoFullName();
+        try {
+            return gh.listComments(token, blocker.issue()).stream()
+                    .filter(cm -> cm.authorLogin() != null && hasWriteAccess(token, repo, cm.authorLogin()))
+                    .toList();
+        } catch (GitHubException e) {
+            if (e.status() == 403 || e.status() == 404) {
+                return List.of();
+            }
+            throw e;
+        }
     }
 
     // ---- writes with agent text ----

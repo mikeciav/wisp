@@ -175,7 +175,7 @@ Each poll does five things:
 4. **Checks the retry cap.** See the When the agent can't finish section.
 5. **Starts the workflow.** It starts `IssueWorkflow` with the ID `issue:<owner>/<repo>#<n>`, using the "allow duplicate" ID reuse policy. If a run is already going, the "already started" error is expected and ignored. That's how a re-found issue doesn't get a second run.
 
-Note that a blocker closed as "not planned" counts as closed. The agent's prompt mentions it, though, so the agent knows the dependency never landed.
+Note that a blocker closed as "not planned" counts as closed. The agent's prompt carries the content of every closed blocker, with a note on the ones closed as "not planned" so the agent knows the dependency never landed.
 
 ## The issue workflow
 
@@ -211,7 +211,7 @@ The prompt includes:
 
 - the issue title and body
 - every comment on the issue **from someone with write access**, so a retry sees the whole conversation, including earlier hand-backs and human replies. Comments from anyone else are dropped, which extends the "taking orders from strangers" anti-goal to issues. The issue body is always included, even when a stranger wrote it, since whoever applied the trigger has endorsed it.
-- notes about any "not planned" blockers
+- each closed blocker's title, body and comments (comments only from people with write access to the blocker's repository), with a note on any closed as "not planned". A blocker in a repository the account cannot read is listed without comments.
 - when continuing after a pause, the "where I left off" comment, plus a note that the branch already holds work in progress
 - an instruction not to commit, push or call GitHub, since Wisp does all of that
 - the result contract below
