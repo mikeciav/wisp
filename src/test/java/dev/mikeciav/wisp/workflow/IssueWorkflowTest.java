@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -40,6 +41,7 @@ import dev.mikeciav.wisp.notify.NotifyActivities;
 import dev.mikeciav.wisp.safety.Marker;
 import dev.mikeciav.wisp.safety.MarkerType;
 import dev.mikeciav.wisp.safety.SecretLeak;
+import io.temporal.activity.Activity;
 import io.temporal.api.enums.v1.IndexedValueType;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowFailedException;
@@ -56,6 +58,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -399,25 +402,39 @@ class IssueWorkflowTest {
     @Test
     void cancellingMidRunHandsBackAndEndsCancelled() throws Exception {
         CountDownLatch running = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean agentFinished = new AtomicBoolean();
+        AtomicBoolean finishedBeforeRemoval = new AtomicBoolean();
+        // Heartbeats until the cancel reaches the activity, like the real one does while claude runs.
         when(agent.runAgent(any())).thenAnswer(inv -> {
             running.countDown();
-            release.await(30, TimeUnit.SECONDS);
-            return done();
+            try {
+                for (int i = 0; i < 300; i++) {
+                    Activity.getExecutionContext().heartbeat(i);
+                    Thread.sleep(100);
+                }
+                return done();
+            } finally {
+                agentFinished.set(true);
+            }
         });
+        doAnswer(inv -> {
+            finishedBeforeRemoval.set(agentFinished.get());
+            return null;
+        }).when(git).removeWorkspace(WS);
 
-        WorkflowStub stub = start(0);
+        // A short heartbeat timeout keeps the SDK's heartbeat throttling, and so the cancel delivery, fast.
+        WorkflowStub stub = start(0, Duration.ofSeconds(1));
         assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
         stub.cancel();
 
         assertThatThrownBy(() -> stub.getResult(IssueResult.class))
                 .isInstanceOf(WorkflowFailedException.class)
                 .hasCauseInstanceOf(CanceledFailure.class);
-        release.countDown();
         verify(gitHub).postComment(ISSUE, ACCOUNT, new Marker(MarkerType.INFRA_FAILURE, Map.of()),
                 IssueWorkflowImpl.CANCELLED);
         verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
         verify(git).removeWorkspace(WS);
+        assertThat(finishedBeforeRemoval).isTrue();
         verify(git, never()).push(any(), any());
     }
 
@@ -487,6 +504,23 @@ class IssueWorkflowTest {
     }
 
     @Test
+    void misconfiguredBoardFailsTheHandbackStatusMoveFast() {
+        when(agent.runAgent(any())).thenReturn(blocked("I need the API spec."));
+        doThrow(new IllegalArgumentException("Project mikeciav/1 has no Status option named Needs human"))
+                .when(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        long start = env.currentTimeMillis();
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        verify(gitHub, times(1)).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        InOrder order = inOrder(notifier, gitHub, git);
+        order.verify(notifier).notify(eq(ACCOUNT), eq("Handed back"), anyString(), anyString());
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        order.verify(git).removeWorkspace(WS);
+        assertThat(env.currentTimeMillis() - start).isLessThan(Duration.ofMinutes(1).toMillis());
+    }
+
+    @Test
     void usageGateInThePastDoesNotSleep() {
         Instant start = Instant.ofEpochMilli(env.currentTimeMillis());
         when(usage.usageGate(eq(ACCOUNT), anyDouble())).thenReturn(start.minus(Duration.ofHours(1)));
@@ -512,13 +546,17 @@ class IssueWorkflowTest {
     }
 
     private WorkflowStub start(int priorHandbacks) {
+        return start(priorHandbacks, Duration.ofMinutes(5));
+    }
+
+    private WorkflowStub start(int priorHandbacks, Duration heartbeatTimeout) {
         IssueWorkflow workflow = env.getWorkflowClient().newWorkflowStub(IssueWorkflow.class,
                 WorkflowOptions.newBuilder()
                         .setTaskQueue(ActivityStubs.WORKFLOW_QUEUE)
                         .setWorkflowId(ISSUE.workflowId())
                         .build());
         IssueWorkflowInput input = new IssueWorkflowInput(new Candidate(ISSUE, ACCOUNT, SIGNALS), priorHandbacks,
-                true, 0.9, Duration.ofMinutes(90), Duration.ofMinutes(5));
+                true, 0.9, Duration.ofMinutes(90), heartbeatTimeout);
         WorkflowStub stub = WorkflowStub.fromTyped(workflow);
         WorkflowClient.start(workflow::run, input);
         return stub;

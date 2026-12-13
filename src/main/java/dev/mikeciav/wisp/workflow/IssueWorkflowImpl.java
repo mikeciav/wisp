@@ -276,13 +276,14 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                     log.error("Could not post the hand-back comment on {}: {}", issue, causeMessage(e));
                 }
             }
+            // Notify before the status move, so a human hears about it even while the move is still retrying.
+            notifyQuietly("Handed back", issue.repoFullName() + "#" + issue.number() + " needs a human.",
+                    issueUrl());
             try {
                 patientGitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.NEEDS_HUMAN);
             } catch (ActivityFailure e) {
                 log.error("Could not move {} to needs-human: {}", issue, causeMessage(e));
             }
-            notifyQuietly("Handed back", issue.repoFullName() + "#" + issue.number() + " needs a human.",
-                    issueUrl());
             removeWorkspaceQuietly();
         }).run();
         return IssueResult.HANDED_BACK;

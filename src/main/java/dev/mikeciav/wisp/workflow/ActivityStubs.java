@@ -8,6 +8,7 @@ import dev.mikeciav.wisp.github.GitHubActivities;
 import dev.mikeciav.wisp.github.GitHubActivitiesImpl;
 import dev.mikeciav.wisp.notify.NotifyActivities;
 import dev.mikeciav.wisp.safety.SecretLeak;
+import io.temporal.activity.ActivityCancellationType;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
 import io.temporal.workflow.Workflow;
@@ -28,6 +29,13 @@ public final class ActivityStubs {
     /** Agent activities only, so the worker's concurrency cap limits agent runs and nothing else. */
     public static final String AGENT_QUEUE = "wisp-agent";
 
+    /**
+     * The failure type Temporal reports for an {@link IllegalArgumentException} thrown by an activity. The GitHub
+     * gateway throws it for configuration that a retry can't fix, such as a board without the configured Status
+     * field or option.
+     */
+    static final String MISCONFIGURED = IllegalArgumentException.class.getName();
+
     static final Duration AGENT_MARGIN = Duration.ofMinutes(5);
     /** The summary activity gives Claude 5 minutes; this leaves the same margin on top. */
     static final Duration SUMMARY_TIMEOUT = Duration.ofMinutes(10);
@@ -38,7 +46,7 @@ public final class ActivityStubs {
         return ActivityOptions.newBuilder()
                 .setStartToCloseTimeout(Duration.ofMinutes(1))
                 .setRetryOptions(retry(5, SecretLeak.TYPE, GitHubActivitiesImpl.GITHUB_REJECTED,
-                        GitHubActivitiesImpl.INVALID_REPO_CONFIG))
+                        GitHubActivitiesImpl.INVALID_REPO_CONFIG, MISCONFIGURED))
                 .build();
     }
 
@@ -56,7 +64,7 @@ public final class ActivityStubs {
                         .setInitialInterval(Duration.ofSeconds(5))
                         .setBackoffCoefficient(2)
                         .setMaximumInterval(Duration.ofMinutes(10))
-                        .setDoNotRetry(SecretLeak.TYPE, GitHubActivitiesImpl.GITHUB_REJECTED)
+                        .setDoNotRetry(SecretLeak.TYPE, GitHubActivitiesImpl.GITHUB_REJECTED, MISCONFIGURED)
                         .build())
                 .build();
     }
@@ -84,6 +92,9 @@ public final class ActivityStubs {
                 .setTaskQueue(AGENT_QUEUE)
                 .setStartToCloseTimeout(runTimeout.plus(AGENT_MARGIN))
                 .setHeartbeatTimeout(heartbeatTimeout)
+                // On cancel, wait until the activity has killed the process, so nothing removes the worktree
+                // while the agent still runs in it.
+                .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
                 .setRetryOptions(retry(2, AgentActivitiesImpl.AGENT_TIMED_OUT, SecretLeak.TYPE))
                 .build();
     }
@@ -94,6 +105,7 @@ public final class ActivityStubs {
                 .setTaskQueue(AGENT_QUEUE)
                 .setStartToCloseTimeout(runTimeout.plus(AGENT_MARGIN))
                 .setHeartbeatTimeout(heartbeatTimeout)
+                .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
                 .setRetryOptions(retry(1))
                 .build();
     }
