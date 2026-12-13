@@ -118,6 +118,35 @@ class HttpGitHubGatewayProjectTest {
         assertThat(stub.requests()).isEmpty();
     }
 
+    @Test
+    void setStatusMatchesOptionNameCaseInsensitively() throws Exception {
+        ProjectMeta board = new ProjectMeta("mikeciav", 1, STATUS_FIELD, Map.of("Ready For Claude", "cap1"));
+        stub.queue("PATCH", BASE + "/items/77", 200, "{\"id\":77}");
+
+        gh.setProjectStatus(T, board, 77L, "ready for claude");
+
+        JsonNode body = new ObjectMapper().readTree(stub.lastRequest().body());
+        assertThat(body.path("fields").get(0).path("value").asText()).isEqualTo("cap1");
+    }
+
+    @Test
+    void issuesWithStatusMatchesCaseInsensitively() {
+        stub.queue("GET", BASE + "/items", 200,
+                "[" + item(1, "Issue", "o/r", 1, "open", "Needs Human") + ","
+                        + item(2, "Issue", "o/r", 2, "open", "Done") + "]");
+
+        assertThat(gh.projectIssuesWithStatus(T, META, "Needs human")).containsExactly(new IssueRef("o", "r", 1));
+    }
+
+    @Test
+    void statusFieldNameMatchesCaseInsensitively() {
+        stub.queue("GET", BASE + "/fields", 200, "[{\"id\":" + STATUS_FIELD + ",\"name\":\"Status\","
+                + "\"data_type\":\"single_select\",\"options\":["
+                + "{\"id\":\"a\",\"name\":{\"raw\":\"Done\",\"html\":\"Done\"}}]}]");
+
+        assertThat(gh.projectMeta(T, "mikeciav", 1, "status").statusFieldId()).isEqualTo(STATUS_FIELD);
+    }
+
     private static String itemWithFields(long id, String contentType, String repo, int number, String state,
                                          String fieldsJson) {
         return "{\"id\":" + id + ",\"content_type\":\"" + contentType + "\",\"content\":{\"number\":" + number

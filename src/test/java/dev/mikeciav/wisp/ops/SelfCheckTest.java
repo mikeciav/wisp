@@ -109,6 +109,21 @@ class SelfCheckTest {
     }
 
     @Test
+    void caseOnlyDifferencesAreNotMissing(CapturedOutput output) throws Exception {
+        check(registry(true), new Behaviour() {
+            public String viewerLogin(String token) {
+                return "octo";
+            }
+
+            public ProjectMeta projectMeta(String t, String o, int n, String f) {
+                return board("Backlog", "Ready For Claude", "In Progress", "In Review", "Done", "Needs Human");
+            }
+        }, OK_PING).run();
+
+        assertThat(output).contains("self-check project ok account=mike").contains("missing=[]");
+    }
+
+    @Test
     void githubFailureIsLoggedNotThrown(CapturedOutput output) throws Exception {
         check(registry(false), new Behaviour() {
             public String viewerLogin(String token) {
