@@ -507,14 +507,14 @@ public class ClaudeCliRunner {
     }
 
     /** Replaces known secret values with "***". */
-    static final class Redactor {
+    public static final class Redactor {
         private final List<String> values;
 
-        Redactor(List<String> values) {
+        public Redactor(List<String> values) {
             this.values = values.stream().filter(v -> v != null && v.length() >= AccountRegistry.MIN_SECRET_LENGTH).toList();
         }
 
-        String apply(String text) {
+        public String apply(String text) {
             if (text == null) {
                 return "";
             }
