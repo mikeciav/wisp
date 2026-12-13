@@ -1,6 +1,6 @@
 spring:
   main:
-    keep-alive: true            # keeps the JVM up until the workers do (Task 16)
+    keep-alive: true            # keeps the JVM up until the workers do (Task 15)
 wisp:
   self-check:
     enabled: true
