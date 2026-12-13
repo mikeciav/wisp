@@ -8,6 +8,8 @@ Everything Wisp keeps lives under one folder, `WISP_ROOT`. It defaults to `/srv/
 export WISP_ROOT=$PWD/.wisp-local    # Mac only - leave it unset on the NUC
 ```
 
+Important note: on a Mac, bind-mounted folders don't keep Linux file owners. Inside the container, files the agent writes show up as owned by root, and Wisp refuses a result file the agent doesn't own, so every run fails with "Result file is owned by root, not the agent". `compose.mac.yaml` fixes that by keeping `repos`, `work`, `runs` and `agent-homes` in Docker volumes inside the VM, where owners are real. The credentials, config and Temporal database still come from `WISP_ROOT`. On a Mac, add `-f compose.yaml -f compose.mac.yaml` to every `docker compose` command below.
+
 ## 1. Creating the token files
 
 Wisp reads every token from a file, never from an env var. Each account needs two:
@@ -93,4 +95,11 @@ The Mac run covers everything except the machine itself. Once the NUC is set up,
 2. **It survives a reboot.** Reboot the NUC, wait for Docker to come back, and run `docker compose ps`. Both services should be up without you running anything, because of `restart: unless-stopped`, and the `wisp-poll` schedule and any earlier workflows should still be in the Temporal UI, since the database is `${WISP_ROOT}/temporal/temporal.db`.
 3. **One sandbox issue runs end to end.** Label an issue in the sandbox repo, then watch it go to a pull request. If that works, the NUC is ready.
 
-Important note: don't run two Wisps against the same repo and Project at once, for example the Fly deployment and a Mac. Both would claim the same issue. Stop one with `fly scale count 0 -a wisp-ap` before you start the other.
+Important note: don't run two Wisps against the same repo and Project at once, for example the Fly deployment and a Mac. Both would claim the same issue. Stop the Fly machine before you start the other one:
+
+```bash
+fly machine stop -a wisp-ap $(fly machines list -a wisp-ap -q)     # before the local run
+fly machine start -a wisp-ap $(fly machines list -a wisp-ap -q)    # afterwards
+```
+
+Please don't use `fly scale count 0` for this, since it destroys the machine. The machine `fly scale count 1` creates afterwards comes up without the token files, so Wisp stops at startup until the next deploy.

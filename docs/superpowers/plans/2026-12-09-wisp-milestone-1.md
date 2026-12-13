@@ -834,7 +834,7 @@ Not part of M1's critical path, and it stays on the pile. It only matters while 
 - **Wisp answers the question, not the GitHub Action,** so the GitHub tokens stay out of repo secrets. `PollWorkflow` runs per schedule tick and then completes, so it can't hold a query. Instead, have `poll()` return a small summary (candidate count found), and decide idle from Temporal alone:
   - `temporal workflow count --query 'WorkflowType="IssueWorkflow" AND ExecutionStatus="Running"'` is `0`, and
   - the latest completed `PollWorkflow` run (newer than 10 minutes) reported `0` candidates.
-- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly scale count 0` on both apps only when idle. A 07:00 run scales both back to 1 (Temporal first).
+- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly machine stop` on both apps only when idle. A 07:00 run starts both again with `fly machine start` (Temporal first). Scaling to 0 is not an option: it destroys the machines, and a machine `fly scale count 1` recreates comes up without the `[[files]]` token mounts.
 - **Needs:** a Fly token that can SSH into and scale both apps (today's deploy token covers only `wisp-ap`).
 - **Accepted trade-off:** an issue labeled after shutdown waits until the morning start. Waking on a label would need webhooks, which v1 doesn't use.
 
