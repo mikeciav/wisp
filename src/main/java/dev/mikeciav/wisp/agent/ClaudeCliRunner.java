@@ -55,13 +55,14 @@ public class ClaudeCliRunner {
 
     /**
      * {@code lastUsage} is the latest usage snapshot, or, once paused, the snapshot that triggered the pause.
-     * {@code outputTail} is the redacted end of stderr and stdout, for failure messages.
+     * {@code timedOut} is true when run-timeout killed it. {@code outputTail} is the redacted end of stderr and stdout, for failure messages.
      */
     public record RunResult(
             int exit,
             String sessionId,
             UsageSnapshot lastUsage,
             boolean pausedForUsage,
+            boolean timedOut,
             Path resultFile,
             Path streamLog,
             String outputTail) {}
@@ -240,7 +241,7 @@ public class ClaudeCliRunner {
                     props.agent().runTimeout(), false,
                     raw -> handle(StreamJsonParser.parse(raw, clock.instant()), p, req, onEvent, state));
         }
-        return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), resultFile,
+        return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), s.timedOut(), resultFile,
                 streamLog, s.tail());
     }
 

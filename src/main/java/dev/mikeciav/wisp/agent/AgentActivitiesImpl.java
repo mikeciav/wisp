@@ -36,6 +36,7 @@ import org.springframework.stereotype.Component;
 public class AgentActivitiesImpl implements AgentActivities {
 
     public static final String AGENT_RUN_FAILED = "AgentRunFailed";
+    public static final String AGENT_TIMED_OUT = "AgentTimedOut";
 
     /** A result file is a few short strings; anything bigger is not one. */
     static final int MAX_RESULT_BYTES = 1 << 20;
@@ -260,6 +261,11 @@ public class AgentActivitiesImpl implements AgentActivities {
             // A pause before the init event leaves sessionId null; resuming then starts a fresh session.
             return new AgentOutcome(AgentStatus.PAUSED, null, null, null, null, r.sessionId(),
                     r.lastUsage().resumeAt(req.usagePauseAt()), log);
+        }
+        if (r.timedOut()) {
+            // Not retryable: a rerun would just burn another run-timeout.
+            throw ApplicationFailure.newNonRetryableFailure(
+                    "Agent run timed out after " + props.agent().runTimeout() + "\n" + r.outputTail(), AGENT_TIMED_OUT);
         }
         if (r.exit() != 0) {
             throw failed("Claude exited with code " + r.exit() + "\n" + r.outputTail());

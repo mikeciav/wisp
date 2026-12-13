@@ -205,7 +205,7 @@ class AgentActivitiesImplTest {
     void resultOwnedByForbiddenOwnerIsRejected() throws IOException {
         Path file = tmp.resolve("result.json");
         Files.writeString(file, "{}");
-        var r = new ClaudeCliRunner.RunResult(0, null, null, false, file, tmp.resolve("log"), "");
+        var r = new ClaudeCliRunner.RunResult(0, null, null, false, false, file, tmp.resolve("log"), "");
         String me = Files.getOwner(file).getName();
 
         assertThat(AgentActivitiesImpl.readResult(r, "nobody-else")).isEqualTo("{}");
@@ -383,7 +383,7 @@ class AgentActivitiesImplTest {
             ApplicationFailure f = applicationFailure(t);
             assertThat(f.getType()).isEqualTo("SetupFailed");
             assertThat(f.isNonRetryable()).isTrue();
-            assertThat(f.getOriginalMessage()).contains("timed out", "started");
+            assertThat(f.getOriginalMessage()).contains("timed out after PT1S", "started");
         });
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
@@ -391,7 +391,7 @@ class AgentActivitiesImplTest {
     }
 
     @Test
-    void agentTimeoutKillsTheCliAndThrowsRetryableAgentRunFailed() throws Exception {
+    void agentTimeoutKillsTheCliAndThrowsNonRetryableAgentTimedOut() throws Exception {
         runTimeout = Duration.ofSeconds(1);
         String fake = AgentTestSupport.script(tmp, "hang.sh", "sleep 30 &\necho $! > \"$PWD/child.pid\"\nwait\n");
         AgentActivities agent = activities(fake);
@@ -399,8 +399,9 @@ class AgentActivitiesImplTest {
 
         assertThatThrownBy(() -> agent.runAgent(request())).satisfies(t -> {
             ApplicationFailure f = applicationFailure(t);
-            assertThat(f.getType()).isEqualTo("AgentRunFailed");
-            assertThat(f.isNonRetryable()).isFalse();
+            assertThat(f.getType()).isEqualTo("AgentTimedOut");
+            assertThat(f.isNonRetryable()).isTrue();
+            assertThat(f.getOriginalMessage()).contains("timed out after PT1S");
         });
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
