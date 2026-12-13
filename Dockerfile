@@ -27,7 +27,7 @@ RUN case "$(dpkg --print-architecture)" in \
     && echo "${sha256}  /usr/local/bin/claude" | sha256sum -c - \
     && chmod 755 /usr/local/bin/claude
 RUN claude --version | grep -q '^2\.1\.341 '
-# The CLI must never update itself. Task 9's runner also passes this in the agent's scrubbed env.
+# The CLI must never update itself. The agent runner also passes this in the agent's scrubbed env.
 ENV DISABLE_AUTOUPDATER=1
 RUN useradd --create-home --shell /usr/sbin/nologin agent
 COPY --from=build /build/target/wisp-*.jar /app/wisp.jar
