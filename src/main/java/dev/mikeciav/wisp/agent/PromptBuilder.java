@@ -25,6 +25,9 @@ public final class PromptBuilder {
     private static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{(\\w+)}}");
     private static final DateTimeFormatter DATE = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC);
     private static final String TEMPLATE = load();
+    /** A {@code <} that would open or close one of the tags that fence GitHub text, with or without spaces. */
+    private static final Pattern FENCE_TAG = Pattern.compile(
+            "<(?=\\s*/?\\s*(?:issue-title|issue-body|comment|previous-run-summary))", Pattern.CASE_INSENSITIVE);
 
     private PromptBuilder() {}
 
@@ -32,8 +35,8 @@ public final class PromptBuilder {
         Map<String, String> values = Map.of(
                 "issueRef", ctx.issue().repoFullName() + "#" + ctx.issue().number(),
                 "branch", ws.branch(),
-                "title", nullToEmpty(ctx.title()),
-                "body", isBlank(ctx.body()) ? "(The issue has no description.)" : ctx.body().strip(),
+                "title", untrusted(nullToEmpty(ctx.title()).strip()),
+                "body", isBlank(ctx.body()) ? "(The issue has no description.)" : untrusted(ctx.body().strip()),
                 "comments", comments(ctx),
                 "blockerNotes", blockerNotes(ctx),
                 "resumeSection", resumeSection(ctx));
@@ -52,14 +55,15 @@ public final class PromptBuilder {
         if (ctx.trustedComments().isEmpty()) {
             return "";
         }
-        return "## Comments\n\n" + ctx.trustedComments().stream()
+        return ctx.trustedComments().stream()
                 .map(PromptBuilder::comment)
                 .collect(Collectors.joining("\n\n")) + "\n\n";
     }
 
     private static String comment(IssueComment c) {
         String date = c.createdAt() == null ? "unknown date" : DATE.format(c.createdAt());
-        return "**@" + c.authorLogin() + "** (" + date + "):\n" + nullToEmpty(c.body()).strip();
+        return "<comment author=\"" + attribute(c.authorLogin()) + "\" date=\"" + date + "\">\n"
+                + untrusted(nullToEmpty(c.body()).strip()) + "\n</comment>";
     }
 
     private static String blockerNotes(IssueContext ctx) {
@@ -82,9 +86,19 @@ public final class PromptBuilder {
         if (isBlank(ctx.pauseSummary())) {
             return "";
         }
-        return "## Where the last run left off\n\n" + ctx.pauseSummary().strip() + "\n\n"
+        return "## Where the last run left off\n\n<previous-run-summary>\n" + untrusted(ctx.pauseSummary().strip())
+                + "\n</previous-run-summary>\n\n"
                 + "The branch already contains work in progress from that run. Review it and continue from there "
                 + "rather than starting over.\n\n";
+    }
+
+    /** GitHub text with every fence tag defused, so it cannot end its block early or open a fake one. */
+    static String untrusted(String text) {
+        return FENCE_TAG.matcher(text).replaceAll("&lt;");
+    }
+
+    private static String attribute(String value) {
+        return value == null ? "" : value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;");
     }
 
     private static boolean isBlank(String s) {

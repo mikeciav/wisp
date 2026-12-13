@@ -6,8 +6,9 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 /**
- * Attribute keys and values must be non-empty, contain no whitespace and no {@code --} (which would end the
- * HTML comment); keys also cannot contain {@code =}.
+ * Attribute keys and values must be non-empty and contain no whitespace. Keys also cannot contain {@code --}
+ * (which would end the HTML comment) or {@code =}. Values may contain anything else: {@link Markers#render}
+ * percent-encodes {@code %} and {@code -} in them, so a value never puts {@code --} into the comment.
  */
 public record Marker(MarkerType type, Map<String, String> attrs) {
 
@@ -37,7 +38,7 @@ public record Marker(MarkerType type, Map<String, String> attrs) {
         if (WHITESPACE.matcher(s).find()) {
             throw new IllegalArgumentException(where + " contains whitespace");
         }
-        if (s.contains("--")) {
+        if (isKey && s.contains("--")) {
             throw new IllegalArgumentException(where + " contains '--'");
         }
         if (isKey && s.contains("=")) {

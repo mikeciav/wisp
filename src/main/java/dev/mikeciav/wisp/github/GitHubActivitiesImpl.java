@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,9 +71,26 @@ public class GitHubActivitiesImpl implements GitHubActivities {
 
     static final Duration WRITE_ACCESS_TTL = Duration.ofHours(24);
 
-    /** An {@code @} that would start a user or team mention; emails such as a@b.com are left alone. */
-    private static final Pattern MENTION = Pattern.compile("(?<![\\w@])@(?=[A-Za-z0-9])");
-    private static final String ZERO_WIDTH_SPACE = "​";
+    /**
+     * An {@code @} that would start a user or team mention: not after a word character, so emails such as
+     * a@b.com are left alone, but after another {@code @}, so {@code @@login} is caught too.
+     */
+    private static final Pattern MENTION = Pattern.compile("(?<!\\w)@(?=[A-Za-z0-9])");
+
+    /**
+     * A GitHub closing keyword followed by an issue reference ({@code #N}, {@code owner/repo#N} or an issue or
+     * pull request URL), which would close that issue when the pull request merges.
+     */
+    private static final Pattern CLOSING_KEYWORD = Pattern.compile(
+            "\\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?=\\s*:?\\s*(?:[\\w.-]+/[\\w.-]+)?#\\d"
+                    + "|\\s*:?\\s*https?://(?:www\\.)?github\\.com/[\\w.-]+/[\\w.-]+/(?:issues|pull)/\\d)",
+            Pattern.CASE_INSENSITIVE);
+
+    /** GitHub rejects pull request titles longer than this. */
+    static final int MAX_TITLE_CHARS = 256;
+
+    public static final String GITHUB_REJECTED = "GitHubRejected";
+    private static final String ZERO_WIDTH_SPACE = "\u200B";
 
     private final GitHubGateway gh;
     private final AccountRegistry accounts;
@@ -101,243 +119,270 @@ public class GitHubActivitiesImpl implements GitHubActivities {
 
     @Override
     public List<Candidate> findCandidates(String account) {
-        AccountProperties acct = accounts.get(account);
-        String token = accounts.githubToken(account);
-        Set<String> allowed = Set.copyOf(acct.repos());
-        Map<IssueRef, EnumSet<TriggerSignal>> found = new LinkedHashMap<>();
+        return guard(() -> {
+            AccountProperties acct = accounts.get(account);
+            String token = accounts.githubToken(account);
+            Set<String> allowed = Set.copyOf(acct.repos());
+            Map<IssueRef, EnumSet<TriggerSignal>> found = new LinkedHashMap<>();
 
-        for (String repo : acct.repos()) {
-            for (IssueRef ref : gh.openIssuesWithLabel(token, repo, LABEL_AUTO)) {
-                if (allowed.contains(ref.repoFullName())) {
-                    found.computeIfAbsent(ref, r -> EnumSet.noneOf(TriggerSignal.class)).add(TriggerSignal.LABEL);
+            for (String repo : acct.repos()) {
+                for (IssueRef ref : gh.openIssuesWithLabel(token, repo, LABEL_AUTO)) {
+                    if (allowed.contains(ref.repoFullName())) {
+                        found.computeIfAbsent(ref, r -> EnumSet.noneOf(TriggerSignal.class)).add(TriggerSignal.LABEL);
+                    }
                 }
             }
-        }
 
-        ProjectProperties project = acct.project();
-        if (project != null) {
-            // One board pass serves both the READY list and the PROJECT signal.
-            List<ProjectItem> items = gh.projectItems(token, projectMeta(account, token));
-            String ready = project.nameFor(WorkStatus.READY);
-            Set<IssueRef> onBoard = new HashSet<>();
-            for (ProjectItem item : items) {
-                if (!allowed.contains(item.issue().repoFullName())) {
-                    continue;
+            ProjectProperties project = acct.project();
+            if (project != null) {
+                // One board pass serves both the READY list and the PROJECT signal.
+                List<ProjectItem> items = gh.projectItems(token, projectMeta(account, token));
+                String ready = project.nameFor(WorkStatus.READY);
+                Set<IssueRef> onBoard = new HashSet<>();
+                for (ProjectItem item : items) {
+                    if (!allowed.contains(item.issue().repoFullName())) {
+                        continue;
+                    }
+                    onBoard.add(item.issue());
+                    if (item.open() && ready.equals(item.status())) {
+                        found.computeIfAbsent(item.issue(), r -> EnumSet.noneOf(TriggerSignal.class));
+                    }
                 }
-                onBoard.add(item.issue());
-                if (item.open() && ready.equals(item.status())) {
-                    found.computeIfAbsent(item.issue(), r -> EnumSet.noneOf(TriggerSignal.class));
-                }
+                found.forEach((ref, signals) -> {
+                    if (onBoard.contains(ref)) {
+                        signals.add(TriggerSignal.PROJECT);
+                    }
+                });
             }
-            found.forEach((ref, signals) -> {
-                if (onBoard.contains(ref)) {
-                    signals.add(TriggerSignal.PROJECT);
-                }
-            });
-        }
 
-        List<Candidate> out = new ArrayList<>();
-        found.forEach((ref, signals) -> out.add(new Candidate(ref, account, signals)));
-        return out;
+            List<Candidate> out = new ArrayList<>();
+            found.forEach((ref, signals) -> out.add(new Candidate(ref, account, signals)));
+            return out;
+        });
     }
 
     @Override
     public Eligibility checkEligibility(Candidate c) {
-        String token = accounts.githubToken(c.account());
-        if (gh.fileContent(token, c.issue().repoFullName(), REPO_CONFIG_PATH).isEmpty()) {
-            return new Eligibility(Eligibility.Kind.NOT_OPTED_IN, List.of(), 0);
-        }
-        String viewer = viewerLogin(c.account(), token);
-        int handbacks = (int) gh.listComments(token, c.issue()).stream()
-                .filter(cm -> ownMarker(cm, viewer, MarkerType.HANDBACK).isPresent())
-                .count();
-        if (handbacks >= props.retries().maxHandbacks()) {
-            return new Eligibility(Eligibility.Kind.CAP_REACHED, List.of(), handbacks);
-        }
-        List<IssueRef> blockers = openBlockers(token, c.issue());
-        if (!blockers.isEmpty()) {
-            return new Eligibility(Eligibility.Kind.BLOCKED, blockers, handbacks);
-        }
-        return new Eligibility(Eligibility.Kind.ELIGIBLE, List.of(), handbacks);
+        return guard(() -> {
+            String token = accounts.githubToken(c.account());
+            if (gh.fileContent(token, c.issue().repoFullName(), REPO_CONFIG_PATH).isEmpty()) {
+                return new Eligibility(Eligibility.Kind.NOT_OPTED_IN, List.of(), 0);
+            }
+            String viewer = viewerLogin(c.account(), token);
+            int handbacks = (int) gh.listComments(token, c.issue()).stream()
+                    .filter(cm -> ownMarker(cm, viewer, MarkerType.HANDBACK).isPresent())
+                    .count();
+            if (handbacks >= props.retries().maxHandbacks()) {
+                return new Eligibility(Eligibility.Kind.CAP_REACHED, List.of(), handbacks);
+            }
+            List<IssueRef> blockers = openBlockers(token, c.issue());
+            if (!blockers.isEmpty()) {
+                return new Eligibility(Eligibility.Kind.BLOCKED, blockers, handbacks);
+            }
+            return new Eligibility(Eligibility.Kind.ELIGIBLE, List.of(), handbacks);
+        });
     }
 
     @Override
     public void postWaitingOnOnce(IssueRef issue, String account, List<IssueRef> blockers) {
-        String token = accounts.githubToken(account);
-        String viewer = viewerLogin(account, token);
-        Set<String> alreadyPosted = new HashSet<>();
-        for (IssueComment cm : gh.listComments(token, issue)) {
-            ownMarker(cm, viewer, MarkerType.WAITING_ON)
-                    .map(m -> m.attrs().get("blocker"))
-                    .ifPresent(alreadyPosted::add);
-        }
-        for (IssueRef blocker : blockers) {
-            String key = refText(blocker);
-            if (alreadyPosted.add(key)) {
-                post(token, issue, new Marker(MarkerType.WAITING_ON, Map.of("blocker", key)),
-                        "Waiting on " + key + ". Work on this issue starts once it is closed.");
+        guardVoid(() -> {
+            String token = accounts.githubToken(account);
+            String viewer = viewerLogin(account, token);
+            Set<String> alreadyPosted = new HashSet<>();
+            for (IssueComment cm : gh.listComments(token, issue)) {
+                ownMarker(cm, viewer, MarkerType.WAITING_ON)
+                        .map(m -> m.attrs().get("blocker"))
+                        .ifPresent(alreadyPosted::add);
             }
-        }
+            for (IssueRef blocker : blockers) {
+                String key = refText(blocker);
+                if (alreadyPosted.add(key)) {
+                    post(token, issue, new Marker(MarkerType.WAITING_ON, Map.of("blocker", key)),
+                            "Waiting on " + key + ". Work on this issue starts once it is closed.");
+                }
+            }
+        });
     }
 
     @Override
     public void markCapReached(Candidate c) {
-        String token = accounts.githubToken(c.account());
-        String viewer = viewerLogin(c.account(), token);
-        boolean posted = gh.listComments(token, c.issue()).stream()
-                .anyMatch(cm -> ownMarker(cm, viewer, MarkerType.LIMIT_REACHED).isPresent());
-        if (!posted) {
-            int max = props.retries().maxHandbacks();
-            post(token, c.issue(), new Marker(MarkerType.LIMIT_REACHED, Map.of()),
-                    "This issue has been handed back " + max + " times, which is the limit, so Wisp will not "
-                            + "pick it up again. Deleting an earlier hand-back comment allows another attempt.");
-        }
-        setStatus(c.issue(), c.account(), c.signals(), WorkStatus.NEEDS_HUMAN);
+        guardVoid(() -> {
+            String token = accounts.githubToken(c.account());
+            String viewer = viewerLogin(c.account(), token);
+            boolean posted = gh.listComments(token, c.issue()).stream()
+                    .anyMatch(cm -> ownMarker(cm, viewer, MarkerType.LIMIT_REACHED).isPresent());
+            if (!posted) {
+                int max = props.retries().maxHandbacks();
+                post(token, c.issue(), new Marker(MarkerType.LIMIT_REACHED, Map.of()),
+                        "This issue has been handed back " + max + " times, which is the limit, so Wisp will not "
+                                + "pick it up again. Deleting an earlier hand-back comment allows another attempt.");
+            }
+            setStatus(c.issue(), c.account(), c.signals(), WorkStatus.NEEDS_HUMAN);
+        });
     }
 
     // ---- status ----
 
     @Override
     public void setStatus(IssueRef issue, String account, Set<TriggerSignal> signals, WorkStatus status) {
-        String token = accounts.githubToken(account);
-        if (signals.contains(TriggerSignal.LABEL)) {
-            String wanted = labelFor(status);
-            for (String label : STATUS_LABELS) {
-                // The wanted label stays put, so the issue never briefly loses it.
-                if (!label.equals(wanted)) {
-                    gh.removeLabel(token, issue, label);
+        guardVoid(() -> {
+            String token = accounts.githubToken(account);
+            if (signals.contains(TriggerSignal.LABEL)) {
+                String wanted = labelFor(status);
+                for (String label : STATUS_LABELS) {
+                    // The wanted label stays put, so the issue never briefly loses it.
+                    if (!label.equals(wanted)) {
+                        gh.removeLabel(token, issue, label);
+                    }
+                }
+                if (wanted != null) {
+                    addLabel(token, issue, wanted);
                 }
             }
-            if (wanted != null) {
-                addLabel(token, issue, wanted);
+            if (signals.contains(TriggerSignal.PROJECT)) {
+                ProjectProperties project = accounts.get(account).project();
+                if (project == null) {
+                    log.warn("Skipping board update for {}: account {} has no project", refText(issue), account);
+                    return;
+                }
+                ProjectMeta meta = projectMeta(account, token);
+                Optional<ProjectItem> item = boardItem(token, meta, issue);
+                if (item.isEmpty()) {
+                    log.warn("Skipping board update for {}: the issue is not on the board", refText(issue));
+                    return;
+                }
+                gh.setProjectStatus(token, meta, item.get().itemId(), project.nameFor(status));
             }
-        }
-        if (signals.contains(TriggerSignal.PROJECT)) {
-            ProjectProperties project = accounts.get(account).project();
-            if (project == null) {
-                log.warn("Skipping board update for {}: account {} has no project", refText(issue), account);
-                return;
-            }
-            ProjectMeta meta = projectMeta(account, token);
-            Optional<ProjectItem> item = boardItem(token, meta, issue);
-            if (item.isEmpty()) {
-                log.warn("Skipping board update for {}: the issue is not on the board", refText(issue));
-                return;
-            }
-            gh.setProjectStatus(token, meta, item.get().itemId(), project.nameFor(status));
-        }
+        });
     }
 
     @Override
     public void setPaused(IssueRef issue, String account, boolean paused) {
-        String token = accounts.githubToken(account);
-        if (paused) {
-            addLabel(token, issue, LABEL_PAUSED);
-        } else {
-            gh.removeLabel(token, issue, LABEL_PAUSED);
-        }
+        guardVoid(() -> {
+            String token = accounts.githubToken(account);
+            if (paused) {
+                addLabel(token, issue, LABEL_PAUSED);
+            } else {
+                gh.removeLabel(token, issue, LABEL_PAUSED);
+            }
+        });
     }
 
     @Override
     public boolean stillPaused(IssueRef issue, String account, Set<TriggerSignal> signals) {
-        String token = accounts.githubToken(account);
-        Issue current = gh.getIssue(token, issue);
-        boolean labelled = current.labels().stream().anyMatch(LABEL_PAUSED::equalsIgnoreCase);
-        if (!current.open() || !labelled) {
-            return false;
-        }
-        if (signals.contains(TriggerSignal.PROJECT)) {
-            ProjectProperties project = accounts.get(account).project();
-            if (project == null) {
-                return true;
+        return guard(() -> {
+            String token = accounts.githubToken(account);
+            Issue current = gh.getIssue(token, issue);
+            boolean labelled = current.labels().stream().anyMatch(LABEL_PAUSED::equalsIgnoreCase);
+            if (!current.open() || !labelled) {
+                return false;
             }
-            String inProgress = project.nameFor(WorkStatus.IN_PROGRESS);
-            return boardItem(token, projectMeta(account, token), issue)
-                    .map(i -> inProgress.equals(i.status()))
-                    .orElse(false);
-        }
-        return true;
+            if (signals.contains(TriggerSignal.PROJECT)) {
+                ProjectProperties project = accounts.get(account).project();
+                if (project == null) {
+                    return true;
+                }
+                String inProgress = project.nameFor(WorkStatus.IN_PROGRESS);
+                return boardItem(token, projectMeta(account, token), issue)
+                        .map(i -> inProgress.equals(i.status()))
+                        .orElse(false);
+            }
+            return true;
+        });
     }
 
     // ---- reads ----
 
     @Override
     public List<IssueRef> openBlockers(IssueRef issue, String account) {
-        return openBlockers(accounts.githubToken(account), issue);
+        return guard(() -> {
+            return openBlockers(accounts.githubToken(account), issue);
+        });
     }
 
     @Override
     public RepoConfig readRepoConfig(IssueRef issue, String account) {
-        String token = accounts.githubToken(account);
-        Optional<String> yaml = gh.fileContent(token, issue.repoFullName(), REPO_CONFIG_PATH);
-        if (yaml.isEmpty()) {
-            return null;
-        }
-        try {
-            return RepoConfig.parse(yaml.get());
-        } catch (IllegalArgumentException e) {
-            // A malformed file stays malformed on retry.
-            throw ApplicationFailure.newNonRetryableFailure(e.getMessage(), INVALID_REPO_CONFIG);
-        }
+        return guard(() -> {
+            String token = accounts.githubToken(account);
+            Optional<String> yaml = gh.fileContent(token, issue.repoFullName(), REPO_CONFIG_PATH);
+            if (yaml.isEmpty()) {
+                return null;
+            }
+            try {
+                return RepoConfig.parse(yaml.get());
+            } catch (IllegalArgumentException e) {
+                // A malformed file stays malformed on retry.
+                throw ApplicationFailure.newNonRetryableFailure(e.getMessage(), INVALID_REPO_CONFIG);
+            }
+        });
     }
 
     @Override
     public IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary) {
-        String token = accounts.githubToken(account);
-        Issue current = gh.getIssue(token, issue);
-        List<IssueComment> trusted = gh.listComments(token, issue).stream()
-                .filter(cm -> cm.authorLogin() != null && hasWriteAccess(token, issue.repoFullName(), cm.authorLogin()))
-                .toList();
-        List<Blocker> notPlanned = gh.blockedBy(token, issue).stream()
-                .filter(b -> !b.open() && "not_planned".equals(b.stateReason()))
-                .toList();
-        return new IssueContext(issue, current.title(), current.body(), trusted, notPlanned, pauseSummary);
+        return guard(() -> {
+            String token = accounts.githubToken(account);
+            Issue current = gh.getIssue(token, issue);
+            List<IssueComment> trusted = gh.listComments(token, issue).stream()
+                    .filter(cm -> cm.authorLogin() != null
+                            && hasWriteAccess(token, issue.repoFullName(), cm.authorLogin()))
+                    .toList();
+            List<Blocker> notPlanned = gh.blockedBy(token, issue).stream()
+                    .filter(b -> !b.open() && "not_planned".equals(b.stateReason()))
+                    .toList();
+            return new IssueContext(issue, current.title(), current.body(), trusted, notPlanned, pauseSummary);
+        });
     }
 
     // ---- writes with agent text ----
 
     @Override
     public void postComment(IssueRef issue, String account, Marker marker, String text) {
-        post(accounts.githubToken(account), issue, marker, text);
+        guardVoid(() -> {
+            post(accounts.githubToken(account), issue, marker, text);
+        });
     }
 
     @Override
     public PublishedPr publishPullRequest(IssueRef issue, String account, Workspace ws, String title, String body,
                                           boolean inProgress) {
-        String safeTitle = neutralizeMentions(title == null ? "" : title.strip());
-        String finalTitle = inProgress ? IN_PROGRESS_PREFIX + safeTitle : safeTitle;
-        String suffix = "\n\nCloses #" + issue.number();
-        String finalBody = fit(neutralizeMentions(body == null ? "" : body), MAX_BODY_CHARS - suffix.length()) + suffix;
-        requireNoSecrets(title, body, finalTitle, finalBody);
+        return guard(() -> {
+            String prefix = inProgress ? IN_PROGRESS_PREFIX : "";
+            String finalTitle = prefix + cut(prTitleText(title), MAX_TITLE_CHARS - prefix.length());
+            // Wisp's own closing line goes on after neutralizing, so it is the only one that closes an issue.
+            String suffix = "\n\nCloses #" + issue.number();
+            String finalBody = fit(neutralizeClosingKeywords(neutralizeMentions(body == null ? "" : body)),
+                    MAX_BODY_CHARS - suffix.length()) + suffix;
+            requireNoSecrets(title, body, finalTitle, finalBody);
 
-        String token = accounts.githubToken(account);
-        String repo = issue.repoFullName();
-        Optional<PullRequest> existing = gh.openPullRequestForBranch(token, repo, ws.branch());
-        if (existing.isPresent()) {
-            PullRequest pr = existing.get();
-            gh.updatePullRequest(token, repo, pr.number(), finalTitle, finalBody);
-            if (pr.draft() && !inProgress) {
-                gh.markReadyForReview(token, pr.nodeId());
+            String token = accounts.githubToken(account);
+            String repo = issue.repoFullName();
+            Optional<PullRequest> existing = gh.openPullRequestForBranch(token, repo, ws.branch());
+            if (existing.isPresent()) {
+                PullRequest pr = existing.get();
+                gh.updatePullRequest(token, repo, pr.number(), finalTitle, finalBody);
+                if (pr.draft() && !inProgress) {
+                    gh.markReadyForReview(token, pr.nodeId());
+                }
+                // A PR already out of draft is never turned back into one.
+                return new PublishedPr(pr.number(), pr.draft() && inProgress);
             }
-            // A PR already out of draft is never turned back into one.
-            return new PublishedPr(pr.number(), pr.draft() && inProgress);
-        }
-        if (!inProgress) {
-            return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
-                    finalBody, false), false);
-        }
-        try {
-            return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
-                    finalBody, true), true);
-        } catch (GitHubException e) {
-            if (!draftUnsupported(e)) {
-                throw e;
+            if (!inProgress) {
+                return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
+                        finalBody, false), false);
             }
-            // Drafts are unavailable on private repos under GitHub Free; the [In Progress] title still says it.
-            log.info("Draft pull requests are unavailable in {}; opening a normal one", repo);
-            return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
-                    finalBody, false), false);
-        }
+            try {
+                return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
+                        finalBody, true), true);
+            } catch (GitHubException e) {
+                if (!draftUnsupported(e)) {
+                    throw e;
+                }
+                // Drafts are unavailable on private repos under GitHub Free; the [In Progress] title still says it.
+                log.info("Draft pull requests are unavailable in {}; opening a normal one", repo);
+                return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
+                        finalBody, false), false);
+            }
+        });
     }
 
     private static boolean draftUnsupported(GitHubException e) {
@@ -372,16 +417,84 @@ public class GitHubActivitiesImpl implements GitHubActivities {
         return MENTION.matcher(text).replaceAll("@" + ZERO_WIDTH_SPACE);
     }
 
+    /** Breaks each closing keyword that precedes an issue reference with a zero-width space after its first letter. */
+    static String neutralizeClosingKeywords(String text) {
+        return CLOSING_KEYWORD.matcher(text).replaceAll(m -> {
+            String keyword = m.group(1);
+            return keyword.charAt(0) + ZERO_WIDTH_SPACE + keyword.substring(1);
+        });
+    }
+
+    /** The agent's title on one line, with mentions and closing keywords neutralized. */
+    static String prTitleText(String title) {
+        String oneLine = title == null ? "" : title.replaceAll("\\s+", " ").strip();
+        return neutralizeClosingKeywords(neutralizeMentions(oneLine));
+    }
+
     /** {@code text} cut to at most {@code budget} characters, ending with a notice when cut. */
     static String fit(String text, int budget) {
         if (text.length() <= budget) {
             return text;
         }
-        int end = Math.max(0, budget - TRUNCATED_NOTICE.length());
+        return cut(text, Math.max(0, budget - TRUNCATED_NOTICE.length())) + TRUNCATED_NOTICE;
+    }
+
+    /** {@code text} cut to at most {@code max} characters, never between the two halves of a surrogate pair. */
+    static String cut(String text, int max) {
+        if (text.length() <= max) {
+            return text;
+        }
+        int end = max;
         if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {
             end--;
         }
-        return text.substring(0, end) + TRUNCATED_NOTICE;
+        return text.substring(0, end);
+    }
+
+    // ---- GitHub rejections ----
+
+    private <T> T guard(Supplier<T> body) {
+        try {
+            return body.get();
+        } catch (GitHubException e) {
+            throw asFailure(e);
+        }
+    }
+
+    private void guardVoid(Runnable body) {
+        guard(() -> {
+            body.run();
+            return null;
+        });
+    }
+
+    /**
+     * A GitHub error that retrying can fix (rate limits, 5xx, timeouts, conflicts) is rethrown as is, so Temporal
+     * retries it. Any other 4xx, such as a 422 validation failure, fails the same way every time, so it becomes a
+     * non-retryable {@code GitHubRejected} failure carrying the message with known secret values removed.
+     */
+    RuntimeException asFailure(GitHubException e) {
+        if (retryable(e)) {
+            return e;
+        }
+        String message = e.getMessage() == null ? "" : e.getMessage();
+        for (String value : accounts.namedSecretValues().values()) {
+            if (value != null && !value.isEmpty()) {
+                message = message.replace(value, "[redacted]");
+            }
+        }
+        return ApplicationFailure.newNonRetryableFailure(message, GITHUB_REJECTED, e.status());
+    }
+
+    static boolean retryable(GitHubException e) {
+        int status = e.status();
+        if (status < 400 || status >= 500 || e.isRateLimited()) {
+            return true;
+        }
+        // Secondary rate limits are 403s that carry Retry-After or say so in the body.
+        boolean secondaryLimit = status == 403 && (e.retryAfter() != null
+                || (e.body() != null && e.body().toLowerCase(Locale.ROOT).contains("rate limit")));
+        return secondaryLimit || status == 408 || status == 409 || status == 425 || status == 429;
     }
 
     // ---- helpers ----

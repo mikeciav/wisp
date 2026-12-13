@@ -12,12 +12,14 @@ public final class Markers {
 
     private static final Pattern LINE = Pattern.compile("<!-- wisp:([a-z-]+)((?: [^\\s=]+=\\S+)*) -->");
 
+    private static final Pattern ENCODED = Pattern.compile("%(25|2[Dd])");
+
     private Markers() {}
 
     public static String render(Marker marker) {
         // sorted for deterministic output
         String attrs = new TreeMap<>(marker.attrs()).entrySet().stream()
-                .map(e -> e.getKey() + "=" + e.getValue())
+                .map(e -> e.getKey() + "=" + encode(e.getValue()))
                 .collect(Collectors.joining(" "));
         return "<!-- wisp:" + marker.type().wireName() + (attrs.isEmpty() ? "" : " " + attrs) + " -->";
     }
@@ -46,7 +48,7 @@ public final class Markers {
         if (!rest.isEmpty()) {
             for (String pair : rest.split(" ")) {
                 int eq = pair.indexOf('=');
-                attrs.put(pair.substring(0, eq), pair.substring(eq + 1));
+                attrs.put(pair.substring(0, eq), decode(pair.substring(eq + 1)));
             }
         }
         try {
@@ -54,5 +56,15 @@ public final class Markers {
         } catch (IllegalArgumentException e) {
             return Optional.empty(); // untrusted text with an invalid attribute is not one of our markers
         }
+    }
+
+    /** Percent-encodes {@code %} and {@code -}, so a value can never put {@code --} into the HTML comment. */
+    static String encode(String value) {
+        return value.replace("%", "%25").replace("-", "%2D");
+    }
+
+    /** Reverses {@link #encode}. Other {@code %} sequences, and a raw {@code -}, are kept as written. */
+    static String decode(String value) {
+        return ENCODED.matcher(value).replaceAll(m -> m.group(1).equals("25") ? "%" : "-");
     }
 }

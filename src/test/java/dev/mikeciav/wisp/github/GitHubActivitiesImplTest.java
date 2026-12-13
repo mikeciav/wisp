@@ -186,6 +186,19 @@ class GitHubActivitiesImplTest {
     }
 
     @Test
+    void waitingOnHandlesRepoNamesWithDoubleDash() {
+        IssueRef blocker = new IssueRef("owner", "my--repo", 4);
+
+        activities.postWaitingOnOnce(ISSUE, ACCOUNT, List.of(blocker));
+        activities.postWaitingOnOnce(ISSUE, ACCOUNT, List.of(blocker));
+
+        assertThat(gh.posted).hasSize(1);
+        String markerLine = gh.posted.getFirst().lines().findFirst().orElseThrow();
+        assertThat(markerLine).isEqualTo("<!-- wisp:waiting-on blocker=owner/my%2D%2Drepo#4 -->");
+        assertThat(Markers.parse(gh.posted.getFirst()).map(m -> m.attrs().get("blocker"))).contains("owner/my--repo#4");
+    }
+
+    @Test
     void markCapReachedPostsOnceAndMovesToNeedsHuman() {
         Candidate c = new Candidate(ISSUE, ACCOUNT, LABEL);
 
@@ -330,7 +343,7 @@ class GitHubActivitiesImplTest {
         activities.postComment(ISSUE, ACCOUNT, new Marker(MarkerType.HANDBACK, Map.of("attempt", "1")), text);
 
         String posted = gh.posted.getFirst();
-        assertThat(posted).startsWith("<!-- wisp:handback attempt=1 -->\nping @​octocat and @​acme/team, "
+        assertThat(posted).startsWith("<!-- wisp:handback attempt=1 -->\nping @\u200Boctocat and @\u200Bacme/team, "
                 + "mail a@b.com ");
         assertThat(posted).hasSize(GitHubActivitiesImpl.MAX_BODY_CHARS).endsWith("(truncated)");
         assertThat(Markers.parse(posted)).map(Marker::type).contains(MarkerType.HANDBACK);
@@ -367,13 +380,44 @@ class GitHubActivitiesImplTest {
     }
 
     @Test
-    void publishPropagatesOtherValidationFailures() {
+    void publishOtherValidationFailureIsNonRetryableGitHubRejected() {
         gh.draftFailure = new GitHubException(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"message\":"
                 + "\"No commits between main and wisp/issue-7\"}]}");
 
         assertThatThrownBy(() -> activities.publishPullRequest(ISSUE, ACCOUNT, WS, "Add retry", "x", true))
-                .isInstanceOf(GitHubException.class);
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> {
+                    assertThat(f.getType()).isEqualTo(GitHubActivitiesImpl.GITHUB_REJECTED);
+                    assertThat(f.isNonRetryable()).isTrue();
+                    assertThat(f.getOriginalMessage()).contains("422").contains("No commits between");
+                });
         assertThat(gh.opened).isEmpty();
+    }
+
+    @Test
+    void rateLimitStaysRetryable() {
+        gh.draftFailure = new GitHubException(403, "API rate limit exceeded", null, "0", "1765500000");
+
+        assertThatThrownBy(() -> activities.publishPullRequest(ISSUE, ACCOUNT, WS, "Add retry", "x", true))
+                .isInstanceOfSatisfying(GitHubException.class, e -> assertThat(e.isRateLimited()).isTrue());
+
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(429, "slow down"))).isTrue();
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(403,
+                "You have exceeded a secondary rate limit"))).isTrue();
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(502, "bad gateway"))).isTrue();
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(409, "conflict"))).isTrue();
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(403, "Resource not accessible"))).isFalse();
+        assertThat(GitHubActivitiesImpl.retryable(new GitHubException(404, "Not Found"))).isFalse();
+    }
+
+    @Test
+    void rejectionMessageHasKnownSecretsRemoved() {
+        gh.labelFailure = new GitHubException(422, "Validation Failed near " + TOKEN);
+
+        assertThatThrownBy(() -> activities.setPaused(ISSUE, ACCOUNT, true))
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> {
+                    assertThat(f.getType()).isEqualTo(GitHubActivitiesImpl.GITHUB_REJECTED);
+                    assertThat(f.getMessage()).doesNotContain(TOKEN).contains("[redacted]");
+                });
     }
 
     @Test
@@ -406,8 +450,8 @@ class GitHubActivitiesImplTest {
                 false);
 
         FakeGitHub.Opened o = gh.opened.getFirst();
-        assertThat(o.body()).isEqualTo("Thanks @​octocat, see me@example.com.\n\nCloses #7");
-        assertThat(o.title()).isEqualTo("Fix for @​octocat");
+        assertThat(o.body()).isEqualTo("Thanks @\u200Boctocat, see me@example.com.\n\nCloses #7");
+        assertThat(o.title()).isEqualTo("Fix for @\u200Boctocat");
     }
 
     @Test
@@ -421,7 +465,44 @@ class GitHubActivitiesImplTest {
     @Test
     void neutralizeLeavesEmailsAndBareAtSignsAlone() {
         assertThat(GitHubActivitiesImpl.neutralizeMentions("@a, (@b) a@b.com @ @@c x_@d"))
-                .isEqualTo("@​a, (@​b) a@b.com @ @@c x_@d");
+                .isEqualTo("@\u200Ba, (@\u200Bb) a@b.com @ @@\u200Bc x_@d");
+    }
+
+    @Test
+    void publishNeutralizesClosingKeywordsButKeepsWispsOwn() {
+        activities.publishPullRequest(ISSUE, ACCOUNT, WS, "Fixes #42",
+                "Fixes #42, closes: other/repo#3 and Resolved https://github.com/acme/app/issues/9.\n"
+                        + "The fix is ready; it closes nothing else. Prefixes #5 stay.", false);
+
+        FakeGitHub.Opened o = gh.opened.getFirst();
+        assertThat(o.title()).isEqualTo("F\u200Bixes #42");
+        assertThat(o.body()).isEqualTo("F\u200Bixes #42, c\u200Bloses: other/repo#3 and R\u200Besolved "
+                + "https://github.com/acme/app/issues/9.\n"
+                + "The fix is ready; it closes nothing else. Prefixes #5 stay.\n\nCloses #7");
+        assertThat(o.body()).endsWith("\n\nCloses #7");
+    }
+
+    @Test
+    void publishTitleIsOneLineAndCappedIncludingPrefix() {
+        String title = "Add\nretry\t\tto   sync " + "y".repeat(300);
+
+        activities.publishPullRequest(ISSUE, ACCOUNT, WS, title, "body", true);
+
+        String sent = gh.opened.getFirst().title();
+        assertThat(sent).startsWith("[In Progress] Add retry to sync y").hasSize(GitHubActivitiesImpl.MAX_TITLE_CHARS);
+    }
+
+    @Test
+    void cutNeverSplitsASurrogatePair() {
+        String emoji = "\uD83D\uDE00";
+        assertThat(GitHubActivitiesImpl.cut("ab" + emoji + "cd", 3)).isEqualTo("ab");
+        assertThat(GitHubActivitiesImpl.cut("ab" + emoji + "cd", 4)).isEqualTo("ab" + emoji);
+
+        int budget = 40;
+        String text = "x".repeat(budget - GitHubActivitiesImpl.TRUNCATED_NOTICE.length() - 1) + emoji + "tail".repeat(20);
+        String fitted = GitHubActivitiesImpl.fit(text, budget);
+        assertThat(fitted).endsWith(GitHubActivitiesImpl.TRUNCATED_NOTICE).hasSizeLessThanOrEqualTo(budget);
+        assertThat(fitted.chars().anyMatch(ch -> Character.isSurrogate((char) ch))).isFalse();
     }
 
     // ---- fakes ----
@@ -474,6 +555,7 @@ class GitHubActivitiesImplTest {
         final List<String> markedReady = new ArrayList<>();
         PullRequest openPr;
         GitHubException draftFailure;
+        GitHubException labelFailure;
         int projectItemsCalls;
         int projectItemIdCalls;
         int writeAccessCalls;
@@ -563,6 +645,9 @@ class GitHubActivitiesImplTest {
         @Override
         public void ensureLabel(String token, String repoFullName, String name, String color) {
             labelCalls++;
+            if (labelFailure != null) {
+                throw labelFailure;
+            }
             ensured.add(name);
         }
 

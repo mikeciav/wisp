@@ -15,7 +15,9 @@ import java.util.Set;
 
 /**
  * Every GitHub read and write the workflow makes. Text the agent wrote is untrusted: {@link #postComment} and
- * {@link #publishPullRequest} neutralize {@code @mentions}, cap the body and scan for secrets before posting.
+ * {@link #publishPullRequest} neutralize {@code @mentions} (and, in pull requests, closing keywords), cap the
+ * body and scan for secrets before posting. A GitHub 4xx that retrying cannot fix surfaces as a non-retryable
+ * {@code GitHubRejected} failure; rate limits, 5xx and other transient errors stay retryable.
  */
 @ActivityInterface
 public interface GitHubActivities {
