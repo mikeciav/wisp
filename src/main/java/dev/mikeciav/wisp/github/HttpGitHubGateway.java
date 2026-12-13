@@ -171,13 +171,69 @@ public class HttpGitHubGateway implements GitHubGateway {
 
     @Override
     public int openPullRequest(String token, String repoFullName, String head, String base, String title,
-                               String body) {
+                               String body, boolean draft) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("title", title);
         payload.put("head", head);
         payload.put("base", base);
         payload.put("body", body);
+        payload.put("draft", draft);
         return json(send(token, "POST", "/repos/" + repoFullName + "/pulls", payload, null)).path("number").asInt();
+    }
+
+    @Override
+    public Optional<PullRequest> openPullRequestForBranch(String token, String repoFullName, String branch) {
+        String owner = ref(repoFullName, 0).owner();
+        JsonNode list = json(send(token, "GET", "/repos/" + repoFullName + "/pulls?state=open&head="
+                + enc(owner + ":" + branch), null, null));
+        if (!list.isArray() || list.isEmpty()) {
+            return Optional.empty();
+        }
+        JsonNode pr = list.get(0);
+        return Optional.of(new PullRequest(pr.path("number").asInt(), pr.path("node_id").asText(),
+                pr.path("draft").asBoolean(false), pr.path("title").asText("")));
+    }
+
+    @Override
+    public void updatePullRequest(String token, String repoFullName, int number, String title, String body) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("title", title);
+        payload.put("body", body);
+        send(token, "PATCH", "/repos/" + repoFullName + "/pulls/" + number, payload, null);
+    }
+
+    @Override
+    public void markReadyForReview(String token, String pullRequestNodeId) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("query", "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id})"
+                + "{pullRequest{isDraft}}}");
+        payload.put("variables", Map.of("id", pullRequestNodeId));
+        HttpResponse<String> r = raw(token, "POST", "/graphql", payload, null);
+        JsonNode result = json(check(token, r));
+        JsonNode errors = result.path("errors");
+        if (errors.isArray() && !errors.isEmpty()) {
+            List<String> messages = new ArrayList<>();
+            for (JsonNode e : errors) {
+                messages.add(e.path("message").asText("unknown error"));
+            }
+            throw graphqlFailure(token, r, String.join("; ", messages));
+        }
+        JsonNode isDraft = result.path("data").path("markPullRequestReadyForReview").path("pullRequest")
+                .path("isDraft");
+        if (!isDraft.isBoolean() || isDraft.asBoolean()) {
+            throw graphqlFailure(token, r, "pull request is still a draft");
+        }
+    }
+
+    private static GitHubException graphqlFailure(String token, HttpResponse<String> r, String text) {
+        String message = "GraphQL markPullRequestReadyForReview failed: " + text;
+        if (token != null && !token.isEmpty()) {
+            message = message.replace(token, "[redacted]");
+        }
+        return new GitHubException(r.statusCode(), message,
+                r.headers().firstValue("Retry-After").orElse(null),
+                r.headers().firstValue("x-ratelimit-remaining").orElse(null),
+                r.headers().firstValue("x-ratelimit-reset").orElse(null));
     }
 
     @Override

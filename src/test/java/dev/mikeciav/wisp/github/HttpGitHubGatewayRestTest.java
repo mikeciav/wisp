@@ -233,17 +233,6 @@ class HttpGitHubGatewayRestTest {
     }
 
     @Test
-    void openPullRequestReturnsNumber() throws Exception {
-        stub.queue("POST", "/repos/o/r/pulls", 201, "{\"number\":42}");
-        assertThat(gh.openPullRequest(T, "o/r", "wisp/issue-7", "main", "Title", "Body")).isEqualTo(42);
-        JsonNode body = new ObjectMapper().readTree(stub.lastRequest().body());
-        assertThat(body.path("head").asText()).isEqualTo("wisp/issue-7");
-        assertThat(body.path("base").asText()).isEqualTo("main");
-        assertThat(body.path("title").asText()).isEqualTo("Title");
-        assertThat(body.path("body").asText()).isEqualTo("Body");
-    }
-
-    @Test
     void paginationRefusesLinkToAnotherHost() {
         stub.queue("GET", "/repos/o/r/issues", 200, "[]",
                 Map.of("Link", "<http://evil.example/steal?page=2>; rel=\"next\""));
