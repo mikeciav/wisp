@@ -348,7 +348,10 @@ public class GitHubActivitiesImpl implements GitHubActivities {
         });
     }
 
-    /** A blocker in a repo the account cannot read still shows up, just without comments. */
+    /**
+     * A blocker in a repo the account cannot read still shows up, just without comments. A rate-limited 403 is
+     * not that, so it propagates and Temporal retries.
+     */
     private List<IssueComment> trustedBlockerComments(String token, Blocker blocker) {
         String repo = blocker.issue().repoFullName();
         try {
@@ -356,7 +359,7 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                     .filter(cm -> cm.authorLogin() != null && hasWriteAccess(token, repo, cm.authorLogin()))
                     .toList();
         } catch (GitHubException e) {
-            if (e.status() == 403 || e.status() == 404) {
+            if ((e.status() == 403 || e.status() == 404) && !retryable(e)) {
                 return List.of();
             }
             throw e;

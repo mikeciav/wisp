@@ -186,6 +186,21 @@ class GitHubActivitiesImplTest {
     }
 
     @Test
+    void loadIssueContextPropagatesRateLimitedBlockerComments() {
+        gh.issue(ISSUE, true);
+        IssueRef elsewhere = new IssueRef("other", "lib", 2);
+        gh.blockers.put(ISSUE, List.of(new Blocker(elsewhere, false, "completed", "T", "B")));
+        gh.commentFailures.put(elsewhere, new GitHubException(403, "API rate limit exceeded", null, "0", "1765500000"));
+
+        assertThatThrownBy(() -> activities.loadIssueContext(ISSUE, ACCOUNT, null))
+                .isInstanceOfSatisfying(GitHubException.class, e -> assertThat(e.isRateLimited()).isTrue());
+
+        gh.commentFailures.put(elsewhere, new GitHubException(403, "You have exceeded a secondary rate limit"));
+        assertThatThrownBy(() -> activities.loadIssueContext(ISSUE, ACCOUNT, null))
+                .isInstanceOf(GitHubException.class);
+    }
+
+    @Test
     void waitingOnUsesShortRefForSameRepo() {
         activities.postWaitingOnOnce(ISSUE, ACCOUNT,
                 List.of(new IssueRef("acme", "app", 3), new IssueRef("other", "repo", 9)));
