@@ -761,7 +761,7 @@ The poller and the worker wiring come before pause so Wisp can be tested live on
 
   A pause never changes `priorHandbacks`.
 
-  When the outcome has no `resumeAt`, the wait is a guess that doubles with each pause in the workflow: 30m, 1h, 2h, then capped at 4h. A workflow that pauses more than `MAX_CONSECUTIVE_PAUSES` (5) times in a row, with no `DONE`/`BLOCKED` between, gives an infra hand-back `Paused 6 times in a row at the usage limit.` (plus the branch line) instead of pausing again.
+  When the outcome has no `resumeAt`, the wait is a guess that doubles with each pause in the workflow: 30m, 1h, 2h, then capped at 4h. A workflow that pauses more than `MAX_CONSECUTIVE_PAUSES` (5) times in a row, with no `DONE`/`BLOCKED` between, gives an infra hand-back `Paused 6 times in a row at the usage limit.` (plus the branch line) instead of pausing again. Before that hand-back it still commits (`WIP: paused at usage limit`) and pushes, secret scan included, so the sixth run's work is kept. It skips the summary, the `PAUSED` comment, the label and the sleep. If the commit or push fails, the usual infra hand-back for that failure applies.
 
   On cancel, `summarizeProgress` waits until the activity has killed `claude` (`WAIT_CANCELLATION_COMPLETED`, with the run's heartbeat timeout), so the hand-back can't remove the workspace while `claude --resume` still runs in it. `setPaused(true)` uses a patient stub that also waits on cancel, so the hand-back's label removal can't be overtaken by a late add.
 
@@ -773,7 +773,7 @@ The poller and the worker wiring come before pause so Wisp can be tested live on
   - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
   - `pausesWithoutResetTimeBackOff`: five pauses without `resumeAt`, then `DONE`. The gaps between runs are 30m, 1h, 2h, 4h and 4h, each plus 2m.
-  - `sixthPauseInARowHandsBack`: every run pauses. The sixth gives an `INFRA_FAILURE` hand-back naming the branch, after five full pauses.
+  - `sixthPauseInARowHandsBack`: every run pauses. The sixth run's work is committed and pushed, and then an `INFRA_FAILURE` hand-back naming the branch is posted. This comes after five full pauses.
 - [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 13 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
 

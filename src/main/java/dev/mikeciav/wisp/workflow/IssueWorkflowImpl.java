@@ -143,6 +143,12 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                     case PAUSED -> {
                         pauses++;
                         if (pauses > MAX_CONSECUTIVE_PAUSES) {
+                            // Keep this run's work too; a failure here gets the usual hand-back for it.
+                            step = "committing the paused work";
+                            git.commitAll(workspace.path(), "WIP: paused at usage limit");
+                            step = "pushing the paused work";
+                            git.push(workspace, account);
+                            pushedBranch = workspace.branch();
                             return infraHandBack(TOO_MANY_PAUSES + (pushedBranch == null ? ""
                                     : "\n\nThe work is on branch " + pushedBranch + "."));
                         }

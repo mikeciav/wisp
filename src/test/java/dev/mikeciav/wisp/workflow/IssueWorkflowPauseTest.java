@@ -287,7 +287,18 @@ class IssueWorkflowPauseTest {
         verify(agent, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1)).runAgent(any());
         verify(agent, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES))
                 .summarizeProgress(any(), any(), any(), any());
-        verify(git, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).push(any(), any());
+        // Every run's work is committed and pushed, the sixth's included, before the hand-back is posted.
+        int runs = IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1;
+        verify(git, times(runs)).commitAll(WS.path(), "WIP: paused at usage limit");
+        verify(git, times(runs)).push(any(), any());
+        InOrder order = inOrder(agent, git, gitHub);
+        for (int i = 0; i < runs; i++) {
+            order.verify(agent).runAgent(any());
+            order.verify(git).commitAll(WS.path(), "WIP: paused at usage limit");
+            order.verify(git).push(any(), eq(ACCOUNT));
+        }
+        order.verify(gitHub).postComment(eq(ISSUE), eq(ACCOUNT),
+                eq(new Marker(MarkerType.INFRA_FAILURE, Map.of())), anyString());
         verify(gitHub, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).setPaused(ISSUE, ACCOUNT, true);
         verify(gitHub, times(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES)).setPaused(ISSUE, ACCOUNT, false);
         assertThat(postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of())))

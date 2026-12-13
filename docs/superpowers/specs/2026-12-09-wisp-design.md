@@ -279,7 +279,7 @@ Important note: this event isn't documented, so pin the `claude` CLI version in 
 
 A manual re-trigger with `auto-resume: false` follows the same path, through the poller and a new workflow run. That's why the workspace step continues from an existing branch.
 
-But why a fresh run instead of resuming the Claude session itself? Session files live on local disk and can go missing, and a fresh run that reads the summary and the branch works the same either way. Pauses never count toward the hand-back cap. They have a cap of their own, though: a run that pauses six times in a row without finishing or getting stuck is handed back as an infra failure (`Paused 6 times in a row at the usage limit.`), with a link to the branch. And when a pause carries no `resetsAt`, the wait is a guess that doubles with each pause: 30 minutes, then 1 hour, 2 hours, and at most 4 hours.
+But why a fresh run instead of resuming the Claude session itself? Session files live on local disk and can go missing, and a fresh run that reads the summary and the branch works the same either way. Pauses never count toward the hand-back cap. They have a cap of their own, though: a run that pauses six times in a row without finishing or getting stuck is handed back as an infra failure (`Paused 6 times in a row at the usage limit.`), with a link to the branch. Its work is still committed and pushed first. And when a pause carries no `resetsAt`, the wait is a guess that doubles with each pause: 30 minutes, then 1 hour, 2 hours, and at most 4 hours.
 
 Note that if `claude` hits the hard limit anyway - say, you burned through the last 10% interactively - the run is treated exactly like a 90% pause. The summary step may fail in that case, so the stream-log fallback covers it.
 
