@@ -3,8 +3,10 @@ primary_region = "iad"
 
 # No [http_service]: Wisp has no inbound traffic.
 
+kill_timeout = "30s"           # room for the workers to shut down before SIGKILL
+
 [[vm]]
-  memory = "512mb"
+  memory = "1gb"
   cpu_kind = "shared"
   cpus = 1
 

@@ -4,3 +4,6 @@ spring:
   temporal:
     connection:
       target: temporal:7233
+wisp:
+  workers:
+    enabled: true               # false skips the Temporal workers, the poll schedule and runtime directories

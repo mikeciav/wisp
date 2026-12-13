@@ -1,7 +1,9 @@
 spring:
   main:
-    keep-alive: true            # keeps the JVM up until the workers do (Task 15)
+    keep-alive: true            # holds the JVM open regardless of whether the worker threads are daemon threads
 wisp:
+  agent:
+    max-concurrent: 1           # 1 GB holds the JVM and one claude process, not two
   self-check:
     enabled: true
   accounts:
@@ -10,7 +12,7 @@ wisp:
       claude-token-file: /run/secrets/mike_claude_token
       ntfy-topic: wisp-mike
       repos:
-        - mikeciav/wisp
-      project:                  # read-only for the smoke test
+        - mikeciav/wisp-sandbox
+      project:
         owner: mikeciav
-        number: 1
+        number: 2
