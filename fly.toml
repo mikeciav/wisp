@@ -4,7 +4,7 @@ primary_region = "iad"
 # No [http_service]: Wisp has no inbound traffic.
 
 [[vm]]
-  memory = "512mb"
+  memory = "1gb"
   cpu_kind = "shared"
   cpus = 1
 

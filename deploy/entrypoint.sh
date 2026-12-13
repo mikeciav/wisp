@@ -5,4 +5,4 @@ for name in $WISP_FILE_SECRETS; do
     unset "$name"
 done
 unset WISP_FILE_SECRETS
-exec java -XX:+UseSerialGC -XX:MaxRAMPercentage=60 -jar /app/wisp.jar "$@"
+exec java -XX:+UseSerialGC -XX:MaxRAMPercentage=40 -jar /app/wisp.jar "$@"
