@@ -38,11 +38,11 @@
 
 ## Review Focus
 
-1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 14.
-2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 14.
-3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 12.
+1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 15.
+2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 15.
+3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 13.
 4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
-5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 10 and 12.
+5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 11 and 13.
 
 ---
 
@@ -96,7 +96,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `spring-boot-maven-plugin` and `maven-enforcer-plugin` (`requireJavaVersion [25,)`)
 
   Ignore `target/` and `*.env`. Then run `./mvnw dependency:tree`. Expected: one version each of `jackson-databind`, `guava` and `micrometer-core`.
-- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 15, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 16, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
 - [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
 - [ ] **Step 4:** Run `./mvnw test`. Expected: PASS (the enforcer passes on Java 25).
 - [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Maven + Spring Boot + Temporal skeleton"`.
@@ -124,7 +124,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
     - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
-  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 15's `ScheduleBootstrap`) runs.
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 16's `ScheduleBootstrap`) runs.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
@@ -213,7 +213,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 11 reuse it.)
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 12 reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -276,7 +276,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ### Task 6a: Deploy smoke test on Fly.io
 
-Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 16 forward, and Task 16 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 17 forward, and Task 17 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
 
 **Files:**
 - Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
@@ -308,7 +308,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
   - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
 - **`application-fly.yml`:**
-  - `spring.main.keep-alive: true` keeps the JVM up until Task 15's workers do.
+  - `spring.main.keep-alive: true` keeps the JVM up until Task 16's workers do.
   - `wisp.self-check.enabled: true`.
   - One account, `mike`, with token files at the paths above, `ntfy-topic: wisp-mike`, `repos: [mikeciav/wisp]` and `project: {owner: mikeciav, number: 1}`. That project is read-only for the smoke test.
   - Paths stay at the defaults (`/srv/wisp/...`).
@@ -412,20 +412,23 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 9: Sandboxed Claude runner and agent activities
+### Task 9: Sandbox, Claude runner and runAgent
 
 **Files:**
-- Create: `agent/Sandbox.java`, `agent/SetprivSandbox.java`, `agent/NoSandbox.java`, `agent/ClaudeCliRunner.java`, `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`, `src/main/resources/prompts/summarize.md`
+- Create: `agent/Sandbox.java`, `agent/SetprivSandbox.java`, `agent/NoSandbox.java`, `agent/ClaudeCliRunner.java`, `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`
 - Test: `agent/ClaudeCliRunnerTest.java`, `agent/AgentActivitiesImplTest.java`; fake CLIs `src/test/resources/fake-claude/{done,blocked,over-limit,no-result,crash}.sh`
+
+Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runner and `runAgent`. `runSetup` and `summarizeProgress` are Task 10.
 
 **Interfaces:**
 - Consumes: `StreamJsonParser`, `UsageTracker`, `AccountRegistry.claudeToken`, `AgentRequest`, `AgentOutcome`
 - Produces:
   - `interface Sandbox { ProcessBuilder wrap(List<String> command, Path workDir, Map<String,String> env); }`
-    - `SetprivSandbox` prefixes `setpriv --reuid=agent --regid=agent --init-groups --` and replaces the environment entirely with `env`.
+    - `SetprivSandbox` prefixes `setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --` and replaces the environment entirely with `env`.
+    - When `setsid` exists (Linux), both sandboxes put it outermost (`setsid setpriv ... claude ...`), so the CLI's pid is its process group id. Signals go to the whole group, and the group is SIGKILLed once more after the CLI exits for any reason. Without setsid (macOS dev) the runner falls back to the pid plus its descendants.
     - `NoSandbox` (dev and tests only) runs the command as-is with the environment replaced by `env`.
-  - The agent env is exactly `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<paths.agentHomes>/<account>`, `CLAUDE_CODE_OAUTH_TOKEN` and `WISP_RESULT=<tmp>/result-<uuid>.json`. The result directory is outside the worktree.
-  - `ClaudeCliRunner.run(AgentRequest req, Consumer<StreamEvent> onEvent)` returns `RunResult(int exit, String sessionId, UsageSnapshot lastUsage, boolean pausedForUsage, Path resultFile, Path streamLog)`. It runs `<claudeBinary> -p --output-format stream-json --verbose --dangerously-skip-permissions` in the worktree, writes the prompt to stdin and closes it, and tees every line to `streamLog`.
+  - The agent env is exactly `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<paths.agentHomes>/<account>`, `CLAUDE_CODE_OAUTH_TOKEN`, `WISP_RESULT=<tmp>/result-<uuid>.json` and `DISABLE_AUTOUPDATER=1`. The result directory is outside the worktree.
+  - `ClaudeCliRunner.run(AgentRequest req, Consumer<StreamEvent> onEvent)` returns `RunResult(int exit, String sessionId, UsageSnapshot lastUsage, boolean pausedForUsage, Path resultFile, Path streamLog, String outputTail)` (`outputTail` is the redacted end of stdout/stderr, for failure messages). It runs `<claudeBinary> -p --output-format stream-json --verbose --dangerously-skip-permissions` in the worktree, writes the prompt to stdin and closes it, and tees every line to `streamLog`.
     - On a `RateLimit` event, it calls `UsageTracker.record`.
     - If `usage.over(req.usagePauseAt())` is true, it sends SIGINT (`kill -INT <pid>`; Wisp is root, so it can signal `agent`'s process), waits 20s, then `destroyForcibly`, and sets `pausedForUsage`.
   - `@ActivityInterface AgentActivities`:
@@ -433,9 +436,6 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
       - Paused gives `PAUSED`, with `sessionId`, `resumeAt = lastUsage.resumeAt(threshold)` and `streamLogPath`.
       - Otherwise it parses the result JSON (`status`, `summary`, `prTitle`, `commitMessage`, `handback`) into `DONE` or `BLOCKED`.
       - A missing or invalid result file, or a non-zero exit without a pause, throws a retryable `ApplicationFailure` of type `AgentRunFailed` with the stderr/stream tail.
-    - `void runSetup(String account, String workspacePath, String command)`: runs `sh -c <command>` through the same sandbox and env, minus `WISP_RESULT`. Non-zero exits throw a non-retryable `SetupFailed` with the output tail (last 4,000 characters).
-    - `String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath)`: runs `claude --resume <sessionId> -p --max-turns 1 --output-format json` with `prompts/summarize.md` on stdin, and returns the result text. On any failure it returns the fallback built from the stream log: the files touched (from `Edit`/`Write` tool_use inputs) plus the last 5 assistant text blocks.
-
 - [ ] **Step 1:** Implement. Choose `SetprivSandbox` or `NoSandbox` from `wisp.agent.sandbox`.
 - [ ] **Step 2: Write the tests.** Each fake script ignores its args, reads stdin, and prints canned JSONL:
   - `done.sh` prints init, a rate limit at 0.2, then writes `{"status":"done",…}` to `$WISP_RESULT`.
@@ -448,10 +448,8 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - `blockedProducesBlockedOutcomeWithHandback`
   - `overLimitPausesQuicklyWithResumeAt`: completes in under 25s. Status `PAUSED`, `resumeAt` equals the fixture's reset, `sessionId` is set, and `UsageTracker.latest` holds 0.95.
   - `missingResultFileThrowsAgentRunFailed` and `crashThrowsAgentRunFailed` (Review Focus 3)
-  - `envIsScrubbed`: the fake prints `env` to a file. Assert the keys are exactly `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and `WISP_RESULT`, with no GitHub token value.
+  - `envIsScrubbed`: the fake prints `env` to a file. Assert the keys are exactly `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN`, `WISP_RESULT` and `DISABLE_AUTOUPDATER`, with no GitHub token value.
   - `promptGoesToStdinNotArgs`
-  - `setupFailureThrowsWithTail`
-  - `summarizeFallsBackToStreamLog`: the `claude --resume` fake exits 1, and the result lists a touched file from the stream log.
 
   Run activity tests through `TestActivityEnvironment` so heartbeats work.
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
@@ -459,7 +457,30 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 10: Prompt building and GitHub activities
+### Task 10: Setup command and progress summary
+
+**Files:**
+- Modify: `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`
+- Create: `src/main/resources/prompts/summarize.md`
+- Test: `agent/AgentActivitiesImplTest.java` (add to it); fake CLI `src/test/resources/fake-claude/resume-fails.sh`
+
+**Interfaces:**
+- Consumes: Task 9's `Sandbox`, agent env and stream log
+- Produces: two more methods on `AgentActivities`:
+  - `void runSetup(String account, String workspacePath, String command)`: runs `sh -c <command>` through the same sandbox and env, minus `WISP_RESULT`. Non-zero exits throw a non-retryable `SetupFailed` with the output tail (last 4,000 characters).
+  - `String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath)`: runs `claude --resume <sessionId> -p --max-turns 1 --output-format json` with `prompts/summarize.md` on stdin, and returns the result text. On any failure it returns the fallback built from the stream log: the files touched (from `Edit`/`Write` tool_use inputs) plus the last 5 assistant text blocks.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests**, through `TestActivityEnvironment` with `NoSandbox`:
+  - `setupFailureThrowsWithTail`
+  - `setupEnvHasNoResultPath`: the setup command prints `env`, and `WISP_RESULT` is absent.
+  - `summarizeFallsBackToStreamLog`: the `claude --resume` fake exits 1, and the result lists a touched file from the stream log.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: setup command and progress summary activities`.
+
+---
+
+### Task 11: Prompt building and GitHub activities
 
 **Files:**
 - Create: `agent/PromptBuilder.java`, `src/main/resources/prompts/issue.md`, `github/GitHubActivities.java`, `github/GitHubActivitiesImpl.java`
@@ -517,7 +538,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 11: Notifications
+### Task 12: Notifications
 
 **Files:**
 - Create: `notify/NtfyClient.java`, `notify/NotifyActivities.java`, `notify/NotifyActivitiesImpl.java`
@@ -533,14 +554,14 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 12: IssueWorkflow - claim, run, PR, hand-back
+### Task 13: IssueWorkflow - claim, run, PR, hand-back
 
 **Files:**
 - Create: `workflow/IssueWorkflow.java`, `workflow/IssueWorkflowImpl.java`, `workflow/ActivityStubs.java`, `workflow/SearchAttrs.java`
 - Test: `workflow/IssueWorkflowTest.java`
 
 **Interfaces:**
-- Consumes: every activity interface from Tasks 7-11, `IssueWorkflowInput`, `IssueResult`
+- Consumes: every activity interface from Tasks 7-12, `IssueWorkflowInput`, `IssueResult`
 - Produces:
   - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
   - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
@@ -552,7 +573,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
     - `summarizeProgress`: queue `wisp-agent`, startToClose 5m, 1 attempt.
 
   Agent timeouts come from `IssueWorkflowInput`.
-- Flow (this task covers everything except pause, which is Task 13):
+- Flow (this task covers everything except pause, which is Task 14):
   1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
   2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
   3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
@@ -582,7 +603,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 13: IssueWorkflow - usage pause and auto-resume
+### Task 14: IssueWorkflow - usage pause and auto-resume
 
 **Files:**
 - Modify: `workflow/IssueWorkflowImpl.java`
@@ -602,7 +623,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
   If `!autoResume`, it returns `PAUSED_WAITING_FOR_HUMAN`. Otherwise it sets phase `paused`, `Workflow.sleep` until `resumeAt + 2m`, then calls `stillPaused`:
   - False: return `HUMAN_TOOK_OVER` and touch nothing on GitHub.
-  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 12 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
+  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 13 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
 
   A pause never changes `priorHandbacks`.
 
@@ -613,12 +634,12 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - `humanTookOverEndsWithoutTouchingGitHub`: `stillPaused` gives false. Result `HUMAN_TOOK_OVER`, with no `setStatus`/`postComment` after the sleep.
   - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
-- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 12 tests still pass).
+- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 13 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
 
 ---
 
-### Task 14: PollWorkflow
+### Task 15: PollWorkflow
 
 **Files:**
 - Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
@@ -650,7 +671,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 15: Temporal wiring - workers and schedule
+### Task 16: Temporal wiring - workers and schedule
 
 **Files:**
 - Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
@@ -676,7 +697,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 16: Image, Compose and end-to-end check
+### Task 17: Image, Compose and end-to-end check
 
 **Files:**
 - Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
@@ -689,6 +710,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
   - Create the user and group `agent` with no login shell. Wisp runs as root.
   - Set `ENV wisp.agent.sandbox=setpriv`.
+  - The container needs an init that reaps orphans (`tini` as entrypoint or compose `init: true`), and must ship `setsid` and `kill` (`util-linux`, `procps`) for the runner's process-group kill (Task 9).
 - [ ] **Step 2: Write `temporal/Dockerfile` and `compose.yaml`.**
   - **`temporal`:** installs the Temporal CLI and runs `temporal server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Volume `/srv/wisp/temporal:/data`. UI port `8233`.
   - **`wisp`:** depends on `temporal`. Mounts:
@@ -716,9 +738,9 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 
 ---
 
-### Task 17 (optional, deferred): Overnight shutdown on Fly when idle
+### Task 18 (optional, deferred): Overnight shutdown on Fly when idle
 
-Not part of M1's critical path. Mike asked for this to be kept on the pile (2026-12-12). It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 14 and 15, if at all.
+Not part of M1's critical path. Mike asked for this to be kept on the pile (2026-12-12). It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 15 and 16, if at all.
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).
