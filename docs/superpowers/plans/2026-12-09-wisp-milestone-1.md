@@ -1,6 +1,6 @@
 # Wisp Milestone 1 (Happy Path) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Not test-first:** Mike doesn't want TDD. In each task, write the code, then the listed tests, then run them. Don't invoke the test-driven-development skill. The tests are still required.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Not test-first:** TDD is not used. In each task, write the code, then the listed tests, then run them. Don't invoke the test-driven-development skill. The tests are still required.
 
 **Goal:** A running Wisp service that picks up ready issues from either trigger, runs Claude Code on them in a sandboxed workspace, and either opens a PR, hands the issue back, or pauses at 90% subscription usage and resumes on its own.
 
@@ -13,8 +13,8 @@
 ## Global Constraints
 
 - Package root: `dev.mikeciav.wisp`. Source root: `src/main/java/dev/mikeciav/wisp/`. Tests: `src/test/java/dev/mikeciav/wisp/`.
-- Java 25. On Mike's Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
-- **Dependencies (Mike's rule): only what this milestone needs, reuse before adding, and no version mismatches.**
+- Java 25. On the development Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
+- **Dependencies: only what this milestone needs, reuse before adding, and no version mismatches.**
   - The parent is `spring-boot-starter-parent` **3.5.16**, so Boot's BOM manages every shared version. That means one Jackson (2.x as managed by Boot 3.5.16, currently 2.21.4), one JUnit, one Mockito.
   - Spring Boot 4.x is out: the Temporal starter supports only Boot 2.7/3.x, and Boot 4 moves to Jackson 3, while the Temporal SDK uses Jackson 2.
   - The only declared dependencies in M1 are `spring-boot-starter`, `io.temporal:temporal-spring-boot-starter:1.42.0`, `spring-boot-starter-test` (test) and `io.temporal:temporal-testing` (test, version from `temporal-bom` 1.42.0 imported in `dependencyManagement`).
@@ -25,8 +25,8 @@
 - The agent never commits, pushes, or calls GitHub. Only Java activities do.
 - No GitHub token ever appears in a process's argv or in the agent's environment. Pass git auth through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` env vars of the git process only.
 - Wisp refuses to start if `ANTHROPIC_API_KEY` is set in its own environment.
-- **GitHub API: REST only** (Mike's decision, 2026-12-12), including Projects v2, which uses the `/users/{user}/projectsV2/...` REST endpoints. **One exception** (Mike, 2026-12-12): marking a draft PR ready for review has no REST endpoint, so `GitHubGateway.markReadyForReview` sends the single GraphQL mutation `markPullRequestReadyForReview`. Nothing else uses GraphQL.
-- **Hand-back with changes** (Mike, 2026-12-12): when the agent reports `blocked` and made changes, Wisp pushes them and opens a draft PR titled `[In Progress] <issue title>` with `Closes #<n>` in the body, plus the usual hand-back comment. A later run that finishes reuses that PR: new title, new body, marked ready for review.
+- **GitHub API: REST only**, including Projects v2, which uses the `/users/{user}/projectsV2/...` REST endpoints. **One exception:** marking a draft PR ready for review has no REST endpoint, so `GitHubGateway.markReadyForReview` sends the single GraphQL mutation `markPullRequestReadyForReview`. Nothing else uses GraphQL.
+- **Hand-back with changes:** when the agent reports `blocked` and made changes, Wisp pushes them and opens a draft PR titled `[In Progress] <issue title>` with `Closes #<n>` in the body, plus the usual hand-back comment. A later run that finishes reuses that PR: new title, new body, marked ready for review.
 - Labels: `claude:auto`, `claude:working`, `claude:needs-human`, `claude:paused`.
 - Project statuses come from config, with defaults `Ready for Claude`, `In progress`, `In review`, `Needs human`, `Done`.
 - Workflow ID: `issue:<owner>/<repo>#<n>`. Branch: `wisp/issue-<n>`. Schedule ID: `wisp-poll`.
@@ -277,7 +277,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ### Task 6a: Deploy smoke test on Fly.io
 
-Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 18 forward, and Task 18 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 18 forward, and Task 18 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
 
 **Files:**
 - Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
@@ -320,9 +320,9 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - Job `test`: `actions/setup-java` (Temurin 25, Maven cache), then `./mvnw -B test`.
   - Job `deploy` (needs `test`): `superfly/flyctl-actions/setup-flyctl`, then `flyctl deploy --remote-only`, with `FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}`.
   - It deploys only `wisp-ap`. `wisp-ap-temporal` is deployed by hand.
-- **`docs/deploy-fly.md`:** a runbook written in Mike's voice (use the write-like-mike skill). It covers:
+- **`docs/deploy-fly.md`:** a runbook written with the write-like-mike skill. It covers:
   - creating `wisp-ap-temporal` and its volume, and deploying it;
-  - Mike setting `MIKE_GITHUB_PAT` (a classic PAT with `repo` and `project`) and `MIKE_CLAUDE_TOKEN` (from `claude setup-token`) himself with `fly secrets set`;
+  - setting `MIKE_GITHUB_PAT` (a classic PAT with `repo` and `project`) and `MIKE_CLAUDE_TOKEN` (from `claude setup-token`) by hand with `fly secrets set`;
   - creating a deploy token (`fly tokens create deploy -a wisp-ap`) and storing it as the repo secret `FLY_API_TOKEN`;
   - turning off Fly's own GitHub auto-deploy;
   - reading `fly logs -a wisp-ap` for the `self-check` lines.
@@ -419,7 +419,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 - Create: `agent/Sandbox.java`, `agent/SetprivSandbox.java`, `agent/NoSandbox.java`, `agent/ClaudeCliRunner.java`, `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`
 - Test: `agent/ClaudeCliRunnerTest.java`, `agent/AgentActivitiesImplTest.java`; fake CLIs `src/test/resources/fake-claude/{done,blocked,over-limit,no-result,crash}.sh`
 
-Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runner and `runAgent`. `runSetup` and `summarizeProgress` are Task 10.
+Task 9 is split in two: this task is the sandbox, the runner and `runAgent`. `runSetup` and `summarizeProgress` are Task 10.
 
 **Interfaces:**
 - Consumes: `StreamJsonParser`, `UsageTracker`, `AccountRegistry.claudeToken`, `AgentRequest`, `AgentOutcome`
@@ -483,7 +483,7 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ### Task 11: GitHub gateway - pull requests
 
-Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHub activities, which are now Task 12.
+This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 **Files:**
 - Modify: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
@@ -762,15 +762,15 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
 
     No `ANTHROPIC_API_KEY` anywhere.
   - **`ntfy`:** `binwiederhier/ntfy serve`, with a volume for its cache and port `8090:80`.
-- [ ] **Step 3: Write `docs/running.md`** in Mike's voice (use the write-like-mike skill). It covers six things:
-  - creating the token files (classic PAT for Mike, fine-grained for her org if allowed, no `workflow` scope; `claude setup-token` per person);
+- [ ] **Step 3: Write `docs/running.md`** with the write-like-mike skill. It covers six things:
+  - creating the token files (classic PAT for the `mike` account, fine-grained for the `stacey` account's org if allowed, no `workflow` scope; `claude setup-token` per person);
   - `chmod 600` on the credentials;
   - the `/srv/wisp` dirs (`agent-homes/<account>` owned by `agent`);
   - `docker compose up -d`;
   - subscribing to ntfy topics;
   - how to re-trigger after a pause or hand-back.
 - [ ] **Step 4: Verify locally.** Run `docker build -t wisp .`. Expected: the build succeeds. Then run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`.
-- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run with Mike, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
+- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
   - (a) Move a small issue ("add a line to README") to Ready for Claude. Within about 4 minutes the card goes to In progress, then a PR appears and the card goes to In review, with an ntfy push.
   - (b) An impossible issue gives a hand-back comment with `wisp:handback attempt=1`, Needs human, and a push.
   - (c) An issue blocked by an open issue gets exactly one "Waiting on" comment across 3 polls.
@@ -782,7 +782,7 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
 
 ### Task 19 (optional, deferred): Overnight shutdown on Fly when idle
 
-Not part of M1's critical path. Mike asked for this to be kept on the pile (2026-12-12). It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 16 and 17, if at all.
+Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 16 and 17, if at all.
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).

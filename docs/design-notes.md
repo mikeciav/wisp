@@ -4,9 +4,6 @@ Snapshot of decisions from the initial brainstorming session (2026-12-09).
 This is not the final design doc. **Next step:** lay out 2–3 build
 approaches, pick one, then write the full design doc.
 
-Items marked *(call)* are proposals Claude made that weren't explicitly
-discussed. Push back on any of them.
-
 ## What it is
 
 A long-running **Java service on the home NUC, orchestrated with Temporal**.
@@ -16,12 +13,12 @@ It lets Claude Code work through GitHub issues on its own:
 - It implements the work in an isolated environment and opens a PR.
 - It handles review feedback until the PR is merged.
 
-**Users:** Mike and Stacey. It's small scale, with no need for
+**Users:** the `mike` and `stacey` accounts. It's small scale, with no need for
 Kubernetes; Docker Compose on the NUC is enough.
 
 **Why:** it automates what both of them already do by hand, which is
-pointing a Claude session at an issue. It's also an architecture problem
-Mike finds interesting.
+pointing a Claude session at an issue. It's also an interesting
+architecture problem.
 
 **Name:** **Wisp**, after the Night Elf worker in Warcraft III.
 - Bot account: `wisp-bot` or `<name>-wisp`
@@ -50,17 +47,17 @@ Mike finds interesting.
 Both triggers feed one issue-based workflow: `IssueWorkflow(owner/repo#N)`.
 The trigger adapters sit in front of it.
 
-- **Mike:** a story on his **user-owned** Project board moves to the
+- **`mike` account:** a story on its **user-owned** Project board moves to the
   Status **"Ready for Claude"**.
-- **Stacey:** while she works interactively, her agent files follow-up
+- **`stacey` account:** while working interactively, the agent files follow-up
   issues and labels them **`claude:auto`**.
 - **Mechanism: polling every ~2 minutes.**
-  - No GitHub App and no webhooks for now. Mike couldn't create an org
+  - No GitHub App and no webhooks for now. The `mike` account couldn't create an org
     ("Access is temporarily restricted"). Project webhooks are org-only,
     and Apps can't access user-owned Projects.
 - **Always use real issues, not draft items.** PRs need an issue number
   to close, and discussion needs somewhere to live.
-- **Future:** her repos are org-owned, so a GitHub App with webhooks is
+- **Future:** the `stacey` account's repos are org-owned, so a GitHub App with webhooks is
   possible later for those repos only. A slow reconcile poll would stay
   as the safety net.
 
@@ -87,9 +84,9 @@ interactive.
   over REST and `gh`).
 - An issue is eligible when it's **triggered AND all blockers are
   closed**. Otherwise it's skipped and re-checked on the next poll.
-- *(call)* If a blocker was closed as "not planned", treat the issue as
+- If a blocker was closed as "not planned", treat the issue as
   unblocked, but mention it in the agent's prompt.
-- *(call)* Post one "Waiting on #N" comment so it's clear why the issue
+- Post one "Waiting on #N" comment so it's clear why the issue
   hasn't been picked up. Don't repeat it.
 
 ## When the agent can't finish (option B)
@@ -101,11 +98,11 @@ interactive.
 - No PR and no leftover branch. The conversation stays on the issue.
 - **Retry:** a human replies, then re-adds the label or moves the card
   back. The new run reads the whole comment thread.
-- *(call)* The hand-back comment covers what it tried, not just why it
+- The hand-back comment covers what it tried, not just why it
   stopped.
-- *(call)* Each retry is a fresh workflow run under the same ID
+- Each retry is a fresh workflow run under the same ID
   (Temporal allows reusing an ID once the previous run has closed).
-- *(call)* Cap retries at 3, then stop.
+- Cap retries at 3, then stop.
 
 ## PR feedback loop
 
@@ -126,7 +123,7 @@ interactive.
 6. When the PR is merged or closed, the workflow ends and the card moves
    to Done.
 
-*(calls)*
+**Details:**
 - "Unhandled" means no reaction **from the bot**; human reactions don't
   count.
 - Only act on comments from **anyone with write access to the repo**,
@@ -138,13 +135,13 @@ interactive.
 ## Identity and auth
 
 - A **machine user account** (one free per person under GitHub's terms),
-  set up as a collaborator on Mike's repos and invited into Stacey's
-  org.
+  set up as a collaborator on the `mike` account's repos and invited into the
+  `stacey` account's org.
 - A classic PAT with the `repo` and `project` scopes. Fine-grained tokens
   don't support user-owned Projects.
 - **No `workflow` scope**, so the agent can't modify workflow files.
-- Try adding the bot to Mike's user-owned Project (Settings → Manage
-  access), so his personal token never needs to be on the NUC.
+- Try adding the bot to the `mike` account's user-owned Project (Settings → Manage
+  access), so that account's personal token never needs to be on the NUC.
 
 ## Execution environment and secrets
 
@@ -165,12 +162,12 @@ interactive.
   starts that repo's compose services as a per-job compose project and
   network. The agent never gets the Docker socket.
 - **Secret sources:**
-  - **`railway`**, for Stacey's team project: the team already shares
+  - **`railway`**, for the `stacey` account's team project: the team already shares
     secrets in Railway. Use a token scoped to the **dev environment only,
     never production**.
   - **`nuc`**: per-repo env files on the NUC
     (`/srv/<wisp>/secrets/<owner>/<repo>.env`). Filled either by hand
-    over SSH (Mike) or by Mike's idea, a GitHub Actions workflow running
+    over SSH, or by a GitHub Actions workflow running
     on a **self-hosted runner on the NUC** that copies an `autoclaude`
     Environment's secrets into the file. Guardrails for that workflow:
     - Environment-scoped secrets
@@ -183,10 +180,10 @@ interactive.
   secret values, and block anything that contains one.
 - **Dev-grade secrets only.** The bot gets its own credentials where the
   team uses per-person accounts (e.g. Neon).
-- Mike would prefer Stacey's project use Docker Compose Postgres
-  instead of a Neon dev database. Fallback: create a Neon branch per job.
+- Docker Compose Postgres is preferred over a Neon dev database for the
+  `stacey` account's project. Fallback: create a Neon branch per job.
 
-## Execution details (calls)
+## Execution details
 
 - The agent runs as a Temporal activity that shells out to
   `claude -p … --output-format stream-json` in a worktree or container.

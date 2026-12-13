@@ -2,24 +2,24 @@
 
 Wisp is a long-running Java service on the home NUC that lets Claude Code work through GitHub issues on its own. It notices issues that are marked ready, implements each one in an isolated workspace, opens a PR, and keeps handling review feedback until the PR is merged or closed. Temporal does the orchestration, so long waits, retries and restarts are handled for you instead of by hand-rolled state.
 
-This doc is the full design, built from `docs/design-notes.md` (the brainstorming snapshot) plus the decisions made after it. Anything marked **(call)** is a decision Claude made that Mike hasn't explicitly confirmed, so it's fair game to change.
+This doc is the full design, built from `docs/design-notes.md` (the brainstorming snapshot) plus the decisions made after it.
 
 ## Why it exists
 
-Mike and Stacey already point Claude sessions at issues by hand, all day. Wisp automates that hand-off: mark an issue ready, walk away, come back to a PR. It's also an architecture problem Mike finds interesting, which is part of why it's built on Temporal instead of a cron job and a database table.
+Both users already point Claude sessions at issues by hand, all day. Wisp automates that hand-off: mark an issue ready, walk away, come back to a PR. It's also an interesting architecture problem, which is part of why it's built on Temporal instead of a cron job and a database table.
 
-The closest off-the-shelf option, `anthropics/claude-code-action`, covers issue -> PR -> review but can't trigger on GitHub Projects v2 status changes. Mike's whole flow runs through a Projects board, so that's a deal-breaker. Claude runs on a Pro/Max **subscription** login, not API billing, since API billing for ~50 issues a month was estimated at $250-400.
+The closest off-the-shelf option, `anthropics/claude-code-action`, covers issue -> PR -> review but can't trigger on GitHub Projects v2 status changes. The `mike` account's whole flow runs through a Projects board, so that's a deal-breaker. Claude runs on a Pro/Max **subscription** login, not API billing, since API billing for ~50 issues a month was estimated at $250-400.
 
 ## Goals, non-goals and anti-goals
 
 The goals:
 
-- **Two triggers, one workflow.** A card moved to "Ready for Claude" on Mike's user-owned Project, or an issue labelled `claude:auto`, both start the same per-issue workflow.
+- **Two triggers, one workflow.** A card moved to "Ready for Claude" on the `mike` account's user-owned Project, or an issue labelled `claude:auto`, both start the same per-issue workflow.
 - **One issue = one PR.** The agent starts cold with only the issue (body and comments) and the repo.
 - **Respect dependencies.** An issue only starts once every native "blocked by" issue is closed.
-- **Graceful hand-back.** When the agent can't finish, it explains on the issue and gives the issue back to a human. If it made changes, they go up as a **draft PR** titled `[In Progress] <issue title>` that's linked to the issue, so a human can see the work so far (Mike changed this on 2026-12-12; it used to be "no PR, no leftover branch").
+- **Graceful hand-back.** When the agent can't finish, it explains on the issue and gives the issue back to a human. If it made changes, they go up as a **draft PR** titled `[In Progress] <issue title>` that's linked to the issue, so a human can see the work so far.
 - **Review loop.** Review comments, review summaries, conversation comments and CI failures get batched, fixed, pushed and answered until the PR is merged or closed.
-- **The agent takes no actions.** The agent only edits files and runs commands (build, tests) inside its workspace. Every action that leaves the workspace is a plain Java method that Temporal calls as an activity: committing, pushing, opening PRs, commenting, reacting, labelling and moving cards. Mike decided this.
+- **The agent takes no actions.** The agent only edits files and runs commands (build, tests) inside its workspace. Every action that leaves the workspace is a plain Java method that Temporal calls as an activity: committing, pushing, opening PRs, commenting, reacting, labelling and moving cards.
 - **Live within the subscription.** Wisp watches the subscription's usage. At 90% it stops cleanly, pushes what it has, says where it left off, and picks the work back up on its own once the limit resets.
 - **Isolation.** Each job gets its own workspace (milestone 1) and later its own container plus its own Docker Compose project (milestone 3).
 
@@ -44,9 +44,9 @@ The anti-goals - things that would make Wisp a failure even if it technically wo
 Here's what shapes the design, and why each one matters:
 
 - **Polling, not webhooks.** Creating a GitHub org failed with "Access is temporarily restricted". Project webhooks are org-only, and GitHub Apps can't see user-owned Projects. So Wisp polls about every 2 minutes.
-- **Personal accounts for now, a bot account later.** Wisp runs with two sets of credentials, Mike's and Stacey's. Mike decided this. Each set is one GitHub token plus one Claude subscription login. Each person's repos run on that person's credentials **(call)**, so her issues use her subscription's quota, not his. The token types differ:
-  - Mike uses a classic PAT with the `repo` and `project` scopes, since fine-grained tokens don't support user-owned Projects.
-  - Stacey's repos are org-owned, so she can use a fine-grained token scoped to just those repos, if the org allows it.
+- **Personal accounts for now, a bot account later.** Wisp runs with two sets of credentials, one for the `mike` account and one for the `stacey` account. Each set is one GitHub token plus one Claude subscription login. Each account's repos run on that account's credentials, so the `stacey` account's issues use its own subscription's quota, not the `mike` account's. The token types differ:
+  - The `mike` account uses a classic PAT with the `repo` and `project` scopes, since fine-grained tokens don't support user-owned Projects.
+  - The `stacey` account's repos are org-owned, so it can use a fine-grained token scoped to just those repos, if the org allows it.
   - Both tokens deliberately have **no `workflow` scope**.
 
   Moving to a bot account later only changes config.
@@ -54,15 +54,15 @@ Here's what shapes the design, and why each one matters:
   - Wisp can't tell its own comments from yours by author. So every comment it posts carries a hidden marker (see the State on GitHub section).
   - Reactions can't tell the difference either. If you add 👀 by hand, it would look like Wisp's. So "handled" is tracked in workflow state, and reactions are just a visible signal for humans (see the Review loop section).
   - GitHub doesn't notify you about your own @-mentions. So notifications go out through **ntfy** instead (see the Notifications section).
-  - You can't approve your own PRs. If Stacey's org requires approvals, a teammate has to approve the PRs Wisp opens under her account.
+  - You can't approve your own PRs. If the `stacey` account's org requires approvals, a teammate has to approve the PRs Wisp opens under that account.
 
-  One important callout is the blast radius: Mike's classic PAT on the NUC can reach every repo he can. That's one more reason the agent never sees a GitHub token.
+  One important callout is the blast radius: the `mike` account's classic PAT on the NUC can reach every repo that account can. That's one more reason the agent never sees a GitHub token.
 - **No Java Agent SDK.** Wisp shells out to the `claude` CLI, which is also what makes the subscription login work.
 - **The NUC is small.** At most 2 agent runs at once, to protect the CPU and the subscription's usage limits.
 - **SHA-256 repos.** The Wisp repo itself (https://github.com/mikeciav/wisp) uses SHA-256 object IDs, and target repos might too.
   - Important note: use the `git` CLI for everything git-related. Please don't use JGit, since its SHA-256 support is thin.
   - Never parse or store object IDs as 40-character strings.
-- **Mike knows Java best.** The whole service is Java. Kubernetes is optional and not needed.
+- **The whole service is Java.** Kubernetes is optional and not needed.
 
 ## Approaches considered
 
@@ -72,9 +72,9 @@ Three ways to structure the service were on the table:
 2. **Orchestrator and runner as separate deployables.** Workflows and GitHub calls live in one container. Agent runs live in another, which is the only one with the Docker socket and the Claude login. You can redeploy without killing runs, and the runner could move to another machine later. The cost is two deployables, shared contract types and more wiring than two users need on day one.
 3. **No Temporal**, just a plain scheduler and a state table. This was ruled out: durable multi-day waits, debounce timers and retries are exactly what Temporal is for, and the architecture is part of the point.
 
-Mike picked **approach 1**: one module, one deployable.
+**Approach 1** was chosen: one module, one deployable.
 
-One important callout is how the concurrency cap works under approach 1 **(call)**. A Temporal worker's "max concurrent activities" setting applies to every activity on its task queue. Capping that queue at 2 would throttle GitHub calls along with agent runs. So the single Wisp process registers **two workers on two task queues**:
+One important callout is how the concurrency cap works under approach 1. A Temporal worker's "max concurrent activities" setting applies to every activity on its task queue. Capping that queue at 2 would throttle GitHub calls along with agent runs. So the single Wisp process registers **two workers on two task queues**:
 
 - `wisp` for workflows and GitHub activities.
 - `wisp-agent` for the agent activity only, capped at 2 concurrent runs.
@@ -85,9 +85,9 @@ It's still one module and one deployable - it's just the cheapest correct way to
 
 Docker Compose on the NUC runs three services:
 
-- **`temporal`** **(call)**: the Temporal dev server with SQLite persistence on a volume (`temporal server start-dev --db-filename /data/temporal.db --ip 0.0.0.0`). The Temporal UI comes built in. This is the smallest setup that survives restarts. If it ever creaks, the upgrade path is the Temporal server on Postgres, with no code changes.
-- **`wisp`**: the Spring Boot app, built with the `temporal-spring-boot-starter` **(call)**. It runs on the current Java LTS (25) **(call)**, and its package is `dev.mikeciav.wisp` **(call)**.
-- **`ntfy`** **(call)**: a self-hosted ntfy server, which sends push notifications to the ntfy phone app. See the Notifications section.
+- **`temporal`**: the Temporal dev server with SQLite persistence on a volume (`temporal server start-dev --db-filename /data/temporal.db --ip 0.0.0.0`). The Temporal UI comes built in. This is the smallest setup that survives restarts. If it ever creaks, the upgrade path is the Temporal server on Postgres, with no code changes.
+- **`wisp`**: the Spring Boot app, built with the `temporal-spring-boot-starter`. It runs on the current Java LTS (25), and its package is `dev.mikeciav.wisp`.
+- **`ntfy`**: a self-hosted ntfy server, which sends push notifications to the ntfy phone app. See the Notifications section.
 
 Wisp's own image needs a few tools baked in:
 
@@ -115,7 +115,7 @@ wisp:
       ntfy-topic: wisp-mike
       repos:                                 # allowlist - nothing outside it is touched
         - mikeciav/wisp
-      project:                               # optional - only Mike has a Project trigger
+      project:                               # optional - only the `mike` account has a Project trigger
         owner: mikeciav                      # user-owned Project
         number: 1                            # the Project's number
         status-field: Status
@@ -143,7 +143,7 @@ wisp:
     max-handbacks: 3
 ```
 
-The `repos` allowlist **(call)** matters more than it looks. Wisp lists labelled issues per repo, and only for repos on the list, so a stray `claude:auto` label elsewhere never matters. Wisp only considers issues in allowlisted repos that also have a `.wisp.yml` committed on their default branch.
+The `repos` allowlist matters more than it looks. Wisp lists labelled issues per repo, and only for repos on the list, so a stray `claude:auto` label elsewhere never matters. Wisp only considers issues in allowlisted repos that also have a `.wisp.yml` committed on their default branch.
 
 The allowlist also decides whose credentials an issue runs on. A repo belongs to exactly one account, and every GitHub call and agent run for that repo's issues uses that account's token and Claude login. Note that a repo listed under both accounts is a config error, and Wisp refuses to start.
 
@@ -161,21 +161,21 @@ secrets:                           # milestone 3
   names: [DATABASE_URL, STRIPE_TEST_KEY]
 ```
 
-In milestone 1, only `setup` is honored. A repo whose `.wisp.yml` asks for `secrets` or `compose` gets handed back with "this repo needs milestone 3 features" **(call)**, rather than running half-configured.
+In milestone 1, only `setup` is honored. A repo whose `.wisp.yml` asks for `secrets` or `compose` gets handed back with "this repo needs milestone 3 features", rather than running half-configured.
 
 ## Triggers and polling
 
-A Temporal **Schedule** starts a short `PollWorkflow` every 2 minutes, with the overlap policy set to skip **(call)**. That way polling shows up in the Temporal UI like everything else, and a slow poll never stacks up behind itself.
+A Temporal **Schedule** starts a short `PollWorkflow` every 2 minutes, with the overlap policy set to skip. That way polling shows up in the Temporal UI like everything else, and a slow poll never stacks up behind itself.
 
 Each poll does five things:
 
-1. **Finds Project candidates.** The REST Projects API (`GET /users/{owner}/projectsV2/{number}/items?fields=<status field>`) lists items on Mike's Project whose Status is "Ready for Claude". Draft items and issues outside the allowlist are ignored.
+1. **Finds Project candidates.** The REST Projects API (`GET /users/{owner}/projectsV2/{number}/items?fields=<status field>`) lists items on the `mike` account's Project whose Status is "Ready for Claude". Draft items and issues outside the allowlist are ignored.
 2. **Finds label candidates.** For each allowlisted repo, `GET /repos/{owner}/{repo}/issues?labels=claude:auto&state=open` lists the open issues that carry the label. Pull requests in the response are skipped.
 3. **Checks blockers.** For each candidate, it reads the native issue dependencies (`blocked_by`). If any blocker is still open, the issue is skipped this round. The first time that happens, the poll posts one "Waiting on #N" comment. It recognizes its own earlier comment by a hidden marker (see the State on GitHub section), so the comment is never repeated.
 4. **Checks the retry cap.** See the When the agent can't finish section.
 5. **Starts the workflow.** It starts `IssueWorkflow` with the ID `issue:<owner>/<repo>#<n>`, using the "allow duplicate" ID reuse policy. If a run is already going, the "already started" error is expected and ignored. That's how a re-found issue doesn't get a second run.
 
-Note that a blocker closed as "not planned" counts as closed. The agent's prompt mentions it, though, so the agent knows the dependency never landed **(call)**.
+Note that a blocker closed as "not planned" counts as closed. The agent's prompt mentions it, though, so the agent knows the dependency never landed.
 
 ## The issue workflow
 
@@ -186,15 +186,15 @@ Note that a blocker closed as "not planned" counts as closed. The agent's prompt
 Wisp marks the issue as taken, so the next poll doesn't find it again:
 
 - For a Project trigger, it moves the card to "In progress".
-- For a label trigger, it swaps `claude:auto` for `claude:working` **(call)**. Without the swap, an issue whose PR was closed unmerged would match the label query again and loop forever.
+- For a label trigger, it swaps `claude:auto` for `claude:working`. Without the swap, an issue whose PR was closed unmerged would match the label query again and loop forever.
 
-But what if an issue matches both triggers, say it's labelled `claude:auto` and also sits on the Project? Wisp updates **both signals** at every status change: the label swaps and the card moves **(call)**. The workflow state records which signals the issue has (a set, not one trigger type), so neither one is left stale and re-found by the next poll. The same rule applies at every later status change - "In review", hand-back, merge and close.
+But what if an issue matches both triggers, say it's labelled `claude:auto` and also sits on the Project? Wisp updates **both signals** at every status change: the label swaps and the card moves. The workflow state records which signals the issue has (a set, not one trigger type), so neither one is left stale and re-found by the next poll. The same rule applies at every later status change - "In review", hand-back, merge and close.
 
-It then re-checks blockers, since time may have passed. If a new blocker turned up between the poll and the claim, Wisp **un-claims** **(call)**. It puts the card back in "Ready for Claude" and/or restores `claude:auto`, posts the one-time "Waiting on #N" comment, and ends the workflow. The next poll then treats the issue like any other blocked candidate. This doesn't count as a hand-back. It also reads `.wisp.yml` from the default branch. From milestone 3 on, it fails fast if any listed secret is missing, handing back with "missing `X`".
+It then re-checks blockers, since time may have passed. If a new blocker turned up between the poll and the claim, Wisp **un-claims**. It puts the card back in "Ready for Claude" and/or restores `claude:auto`, posts the one-time "Waiting on #N" comment, and ends the workflow. The next poll then treats the issue like any other blocked candidate. This doesn't count as a hand-back. It also reads `.wisp.yml` from the default branch. From milestone 3 on, it fails fast if any listed secret is missing, handing back with "missing `X`".
 
 ### 2. Prepare the workspace
 
-Wisp creates or refreshes the bare mirror in `/srv/wisp/repos/<owner>/<repo>.git`. Then it adds a worktree in `/srv/wisp/work/<owner>/<repo>/<n>` on the branch `wisp/issue-<n>` **(call)**. If that branch already exists on GitHub, the worktree continues from it. That's the case after a usage-limit pause (see the Usage limits section). Otherwise the branch is new, cut from the default branch. Finally it runs `setup` there, if `.wisp.yml` has one.
+Wisp creates or refreshes the bare mirror in `/srv/wisp/repos/<owner>/<repo>.git`. Then it adds a worktree in `/srv/wisp/work/<owner>/<repo>/<n>` on the branch `wisp/issue-<n>`. If that branch already exists on GitHub, the worktree continues from it. That's the case after a usage-limit pause (see the Usage limits section). Otherwise the branch is new, cut from the default branch. Finally it runs `setup` there, if `.wisp.yml` has one.
 
 ### 3. Run the agent
 
@@ -210,15 +210,15 @@ claude -p "<prompt>" \
 The prompt includes:
 
 - the issue title and body
-- every comment on the issue **from someone with write access**, so a retry sees the whole conversation, including earlier hand-backs and human replies. Comments from anyone else are dropped, which extends the "taking orders from strangers" anti-goal to issues **(call)**. The issue body is always included, even when a stranger wrote it, since whoever applied the trigger has endorsed it.
+- every comment on the issue **from someone with write access**, so a retry sees the whole conversation, including earlier hand-backs and human replies. Comments from anyone else are dropped, which extends the "taking orders from strangers" anti-goal to issues. The issue body is always included, even when a stranger wrote it, since whoever applied the trigger has endorsed it.
 - notes about any "not planned" blockers
 - when continuing after a pause, the "where I left off" comment, plus a note that the branch already holds work in progress
 - an instruction not to commit, push or call GitHub, since Wisp does all of that
 - the result contract below
 
-The activity heartbeats on every stream-json event. It has a 90-minute start-to-close timeout, a 5-minute heartbeat timeout and **at most 2 attempts** **(call)**. A second attempt covers a NUC reboot mid-run, and it starts from a fresh worktree.
+The activity heartbeats on every stream-json event. It has a 90-minute start-to-close timeout, a 5-minute heartbeat timeout and **at most 2 attempts**. A second attempt covers a NUC reboot mid-run, and it starts from a fresh worktree.
 
-**The agent takes no actions.** Mike decided this, and it's the core rule of the design. The agent can edit files in its worktree and run commands in its sandbox, which it needs to build and test its work. That's all it can do. It never commits, pushes or talks to GitHub, and it never sees a GitHub token. Every one of those actions is a plain Java method on an activity interface, which the workflow calls. Here are the activities:
+**The agent takes no actions.** This is the core rule of the design. The agent can edit files in its worktree and run commands in its sandbox, which it needs to build and test its work. That's all it can do. It never commits, pushes or talks to GitHub, and it never sees a GitHub token. Every one of those actions is a plain Java method on an activity interface, which the workflow calls. Here are the activities:
 
 - `GitActivities`: refresh the mirror, create the worktree, commit, push and delete branches. These shell out to the `git` CLI.
 - `GitHubActivities`: read issues, PRs, comments, dependencies and permissions; open PRs; comment, reply and react; change labels; move Project cards.
@@ -227,7 +227,7 @@ The activity heartbeats on every stream-json event. It has a 90-minute start-to-
 
 So the workflow is the only place where decisions turn into actions. It's also the only place to read when you want to know what Wisp can do.
 
-**The result contract (call).** The agent reports back through a file instead of acting. Wisp passes it a path outside the repo in the env var `WISP_RESULT`, and the agent writes a JSON file there before finishing:
+**The result contract.** The agent reports back through a file instead of acting. Wisp passes it a path outside the repo in the env var `WISP_RESULT`, and the agent writes a JSON file there before finishing:
 
 ```jsonc
 {
@@ -246,7 +246,7 @@ But why keep the agent off GitHub entirely? Two big benefits. First, Wisp holds 
 
 ### Usage limits
 
-Wisp runs on each person's Claude subscription, which has a 5-hour window and a 7-day window. Wisp watches both and stops at 90% of either. That way the last 10% is left for its own wrap-up and for whatever you're doing interactively. Mike decided both the stop-and-push behavior and the auto-resume.
+Wisp runs on each person's Claude subscription, which has a 5-hour window and a 7-day window. Wisp watches both and stops at 90% of either. That way the last 10% is left for its own wrap-up and for whatever you're doing interactively.
 
 **How Wisp sees usage.** With `--output-format stream-json`, the CLI emits `rate_limit_event` messages carrying live usage for each window. This was checked against CLI 2.1.341, and an event looks like this:
 
@@ -261,14 +261,14 @@ Wisp runs on each person's Claude subscription, which has a 5-hour window and a 
 
 Important note: this event isn't documented, so pin the `claude` CLI version in Wisp's image. Upgrade it on purpose and re-check the format each time. How often the event fires during a long run hasn't been verified yet (see Open questions).
 
-**Before a run (call).** Wisp remembers the most recent usage it saw for each account, along with `resetsAt`. If either window was last seen at 90% or more and hasn't reset yet, the run doesn't start. The workflow sleeps until `resetsAt` instead. Wisp can't see the usage you add interactively, though. So if it has no recent reading, it just starts. The first event arrives within the first response, and Wisp pauses right away if it's already over.
+**Before a run.** Wisp remembers the most recent usage it saw for each account, along with `resetsAt`. If either window was last seen at 90% or more and hasn't reset yet, the run doesn't start. The workflow sleeps until `resetsAt` instead. Wisp can't see the usage you add interactively, though. So if it has no recent reading, it just starts. The first event arrives within the first response, and Wisp pauses right away if it's already over.
 
 **Pausing a run.** As soon as an event shows 90% or more in either window, the `runAgent` activity stops `claude` (SIGINT, then SIGTERM after a grace period). It returns `PAUSED` with the session ID, the usage and `resetsAt`. The workflow then does six things:
 
-1. **Summarizes.** A `summarizeProgress` activity resumes that Claude session (`claude --resume <session-id> -p ...`) for one short, tool-free turn: "summarize what you've done, what's left, and anything the next run should know". If that fails, Wisp falls back to a summary built from the run's own stream log - the files touched and the last few steps **(call)**.
+1. **Summarizes.** A `summarizeProgress` activity resumes that Claude session (`claude --resume <session-id> -p ...`) for one short, tool-free turn: "summarize what you've done, what's left, and anything the next run should know". If that fails, Wisp falls back to a summary built from the run's own stream log - the files touched and the last few steps.
 2. **Commits and pushes.** Java commits the worktree as `WIP: paused at usage limit` and pushes it to `wisp/issue-<n>`, after the secret scan. Before a PR exists, that's a plain branch with no PR yet. In the review loop, it's the PR's own branch.
 3. **Comments.** Wisp posts the summary, a link to the branch, the usage and the time it expects to resume. Before a PR exists, the comment goes on the issue. In the review loop, it goes on the PR.
-4. **Labels.** Wisp adds `claude:paused` **(call)**. The card stays where it is.
+4. **Labels.** Wisp adds `claude:paused`. The card stays where it is.
 5. **Notifies.** The account's ntfy topic gets a push notification.
 6. **Waits.** With `auto-resume: true`, the workflow sleeps on a durable timer until `resetsAt` plus a couple of minutes. With `auto-resume: false`, the workflow ends and the issue waits for a human re-trigger.
 
@@ -285,7 +285,7 @@ Note that if `claude` hits the hard limit anyway - say, you burned through the l
 
 **No API billing.** Wisp starts `claude` with a scrubbed environment, so the agent doesn't inherit anything by accident. It refuses to start if `ANTHROPIC_API_KEY` is set anywhere in its own environment, so a stray key can never silently switch the agent to API billing. The subscription login comes from `CLAUDE_CODE_OAUTH_TOKEN`, which each person generates once with `claude setup-token`. It's read from that account's `claude-token-file`.
 
-**Isolating the agent in milestone 1 (call).** Until per-job containers arrive, `claude` runs inside the Wisp container, so a little care keeps it away from Wisp's credentials:
+**Isolating the agent in milestone 1.** Until per-job containers arrive, `claude` runs inside the Wisp container, so a little care keeps it away from Wisp's credentials:
 
 - It runs as a separate unprivileged Unix user (`agent`, via `setpriv`), so it can't read `/proc/<wisp-pid>/environ`.
 - It gets a scrubbed environment with just `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and `WISP_RESULT`.
@@ -296,7 +296,7 @@ Note that if `claude` hits the hard limit anyway - say, you burned through the l
 
 - **`done`:** Wisp pushes the branch and opens a PR titled from `prTitle`. The body is the summary plus `Closes #<n>`. Wisp then moves the card to "In review" (Project trigger) or leaves the `claude:working` label in place (label trigger).
 - **`blocked`:** see the When the agent can't finish section.
-- **No commits but `done`:** Wisp treats this as `blocked`, with the handback "agent reported done but made no changes" **(call)**.
+- **No commits but `done`:** Wisp treats this as `blocked`, with the handback "agent reported done but made no changes".
 
 ### 5. Review loop
 
@@ -310,28 +310,28 @@ Once the PR is open, the workflow loops: wait 2 minutes on a durable timer, then
 
 It applies four rules to that feedback:
 
-- **"Handled" lives in workflow state (call).** The workflow keeps the set of comment and review IDs it has already handled. Anything not in that set is unhandled. Reactions can't be used for this, since Wisp reacts with your own account and your manual reactions would look identical. Reactions are still added, but only as a visible signal for humans.
+- **"Handled" lives in workflow state.** The workflow keeps the set of comment and review IDs it has already handled. Anything not in that set is unhandled. Reactions can't be used for this, since Wisp reacts with your own account and your manual reactions would look identical. Reactions are still added, but only as a visible signal for humans.
 - **Wisp's own comments are skipped.** It recognizes them by their hidden marker, not by author.
-- **Only people with write access count.** Authors are checked through the collaborator permission endpoint, looking for `admin`, `maintain` or `write`. Results are cached for a day **(call)**.
+- **Only people with write access count.** Authors are checked through the collaborator permission endpoint, looking for `admin`, `maintain` or `write`. Results are cached for a day.
 - **Debounce.** Wisp only acts once the newest unhandled item is at least 5 minutes old. That covers batched reviews and a local review agent that posts comments one at a time.
-- **CI failures can't take reactions.** For those, "handled" means "Wisp already ran on this head commit after this failure". That's tracked in workflow state **(call)**.
+- **CI failures can't take reactions.** For those, "handled" means "Wisp already ran on this head commit after this failure". That's tracked in workflow state.
 
 When a batch is ready, Wisp works through it in order:
 
 1. **Claim.** It adds 👀 to every comment in the batch.
-2. **Run the agent once.** The prompt contains the whole batch, plus failing CI logs (the tail of each failed job's log) **(call)**. The agent fills in `responses`, with one entry per comment: `{ "id": ..., "outcome": "fixed" | "reply", "text": ... }`.
-3. **Push** the new commits. Wisp never force-pushes **(call)**.
+2. **Run the agent once.** The prompt contains the whole batch, plus failing CI logs (the tail of each failed job's log). The agent fills in `responses`, with one entry per comment: `{ "id": ..., "outcome": "fixed" | "reply", "text": ... }`.
+3. **Push** the new commits. Wisp never force-pushes.
 4. **Answer each comment.** A "fixed" comment gets a 👍. A "reply" comment gets the text as a reply plus 😕, and its thread stays open. Wisp never resolves threads.
 5. **Record the batch as handled** in workflow state.
 
 The loop ends when the PR is merged or closed:
 
-- **Merged:** the card moves to "Done", the worktree, local branch and **remote branch** are removed, and the workflow completes. Deleting the remote branch **(call)** keeps the repo tidy, and it lets a later re-run push a fresh `wisp/issue-<n>` without a force-push.
-- **Closed without merging:** the same cleanup happens, and the card moves to "Done" as the notes say. For a label trigger, the `claude:working` label is removed so the issue doesn't sit there looking busy **(call)**.
+- **Merged:** the card moves to "Done", the worktree, local branch and **remote branch** are removed, and the workflow completes. Deleting the remote branch keeps the repo tidy, and it lets a later re-run push a fresh `wisp/issue-<n>` without a force-push.
+- **Closed without merging:** the same cleanup happens, and the card moves to "Done" as the notes say. For a label trigger, the `claude:working` label is removed so the issue doesn't sit there looking busy.
 
 ### When a review round fails
 
-Once a PR is out of draft and in review, the normal hand-back (a new comment plus a draft) doesn't fit, so a failed review round **pauses** the loop instead. Note that the review loop only watches PRs that are ready for review. A hand-back draft waits for a human to re-trigger the issue. Mike decided this. Pausing covers every kind of failure:
+Once a PR is out of draft and in review, the normal hand-back (a new comment plus a draft) doesn't fit, so a failed review round **pauses** the loop instead. Note that the review loop only watches PRs that are ready for review. A hand-back draft waits for a human to re-trigger the issue. Pausing covers every kind of failure:
 
 - the agent reports `blocked` on a request;
 - the secret scan stops a push or reply;
@@ -358,7 +358,7 @@ Note that handled IDs stay small. A PR collects tens of comments, not thousands.
 
 A hand-back has four parts:
 
-- Wisp comments on the issue with what the agent tried and what's in its way, not just why it stopped **(call)**.
+- Wisp comments on the issue with what the agent tried and what's in its way, not just why it stopped.
 - Wisp sends an ntfy notification to the account's topic, since GitHub won't notify you about a comment posted under your own name.
 - For a label trigger, `claude:working` is swapped for `claude:needs-human`. For a Project trigger, the card moves to "Needs human".
 - **If the agent made changes,** Wisp commits them, scans them, pushes `wisp/issue-<n>` and opens a **draft PR** titled `[In Progress] <issue title>`. The body is the hand-back text plus `Closes #<n>`, which links the PR in the issue's Development sidebar. The hand-back comment links the draft. If the agent made no changes, there's only the comment, since GitHub won't open a PR with no diff.
@@ -366,16 +366,16 @@ A hand-back has four parts:
 
 Why a draft? It can't be merged by accident and doesn't ask anyone for a review, and `[In Progress]` tells everyone at a glance that the work isn't done.
 
-To retry, a human replies on the issue, then re-adds `claude:auto` or moves the card back to "Ready for Claude". The next poll starts a **fresh** `IssueWorkflow` run under the same ID **(call)**. Temporal allows reusing an ID once the previous run has closed. The new run reads the whole comment thread, including the hand-back and the reply. If a draft PR exists, the run continues on its branch, so the agent starts from the work so far:
+To retry, a human replies on the issue, then re-adds `claude:auto` or moves the card back to "Ready for Claude". The next poll starts a **fresh** `IssueWorkflow` run under the same ID. Temporal allows reusing an ID once the previous run has closed. The new run reads the whole comment thread, including the hand-back and the reply. If a draft PR exists, the run continues on its branch, so the agent starts from the work so far:
 
 - **It finishes:** Wisp pushes to the same branch, replaces the title with the agent's PR title, updates the body, and marks the draft **ready for review**. It's the same PR, not a new one.
 - **It gets stuck again:** Wisp pushes what's new, updates the draft's body, and posts a new hand-back comment.
 
 Marking a draft ready is the one GitHub call that has no REST endpoint, so it uses a single GraphQL mutation (`markPullRequestReadyForReview`). See the What's left to the builder section.
 
-**The retry cap is 3 hand-backs per issue (call).** Each hand-back comment carries a hidden marker, so the poller can count them straight from the issue. On a fourth trigger, Wisp posts one "hand-back limit reached" comment and returns the issue to needs-human without running the agent.
+**The retry cap is 3 hand-backs per issue.** Each hand-back comment carries a hidden marker, so the poller can count them straight from the issue. On a fourth trigger, Wisp posts one "hand-back limit reached" comment and returns the issue to needs-human without running the agent.
 
-### When something other than the agent fails (call)
+### When something other than the agent fails
 
 Sometimes the run fails before the agent decides `done` or `blocked`. Here are some examples:
 
@@ -401,9 +401,9 @@ Wisp keeps as much state as possible on GitHub, where both people can see it. Th
 <!-- wisp:reply -->
 ```
 
-The labels Wisp uses are `claude:auto` (the trigger), `claude:working`, `claude:needs-human` and `claude:paused`. Wisp creates any that are missing in a repo the first time it needs them **(call)**.
+The labels Wisp uses are `claude:auto` (the trigger), `claude:working`, `claude:needs-human` and `claude:paused`. Wisp creates any that are missing in a repo the first time it needs them.
 
-## Notifications (call)
+## Notifications
 
 GitHub doesn't notify you about comments posted under your own account, so Wisp sends its own notifications through a self-hosted **ntfy** server in the Compose stack. Each account has a topic, and each person subscribes to theirs in the ntfy phone app. Wisp sends a notification for four events:
 
@@ -418,8 +418,8 @@ Note that ntfy is reached over the home network, or over Tailscale when you're a
 
 Each job's secrets come from one of two sources:
 
-- **`railway`**, for Stacey's team project. Wisp uses a Railway token scoped to the **dev** environment only. Railway's token scoping still needs verifying.
-- **`nuc`**, per-repo env files at `/srv/wisp/secrets/<owner>/<repo>.env`. Mike fills these in by hand over SSH, or a GitHub Actions workflow on a **self-hosted runner on the NUC** copies a `wisp` Environment's secrets into the file. That workflow has three guardrails:
+- **`railway`**, for the `stacey` account's team project. Wisp uses a Railway token scoped to the **dev** environment only. Railway's token scoping still needs verifying.
+- **`nuc`**, per-repo env files at `/srv/wisp/secrets/<owner>/<repo>.env`. The env files are filled in by hand over SSH, or a GitHub Actions workflow on a **self-hosted runner on the NUC** copies a `wisp` Environment's secrets into the file. That workflow has three guardrails:
   - It uses Environment-scoped secrets.
   - The runner runs as its own user, with write access only to the secrets directory.
   - Please don't let it run for fork PRs on public repos, since a fork could read the Environment's secrets.
@@ -427,8 +427,8 @@ Each job's secrets come from one of two sources:
 Three rules apply whichever source a repo uses:
 
 - **Fail fast.** Every listed secret must exist before the job starts. Otherwise Wisp hands back with "missing `X`".
-- **Scan everything outgoing.** Before every push, PR body, comment and reply, Wisp scans the text and the pushed diff for known secret values. Anything with a match is blocked, and Wisp hands back instead. This scan exists from milestone 1, even though no secrets are loaded until milestone 3 **(call)**.
-- **Dev-grade secrets only.** Wisp's jobs get their own dev credentials wherever the team uses per-person accounts (e.g. Neon). Mike prefers Docker Compose Postgres in Stacey's project over a Neon dev database. The fallback is a Neon branch per job.
+- **Scan everything outgoing.** Before every push, PR body, comment and reply, Wisp scans the text and the pushed diff for known secret values. Anything with a match is blocked, and Wisp hands back instead. This scan exists from milestone 1, even though no secrets are loaded until milestone 3.
+- **Dev-grade secrets only.** Wisp's jobs get their own dev credentials wherever the team uses per-person accounts (e.g. Neon). Docker Compose Postgres is preferred over a Neon dev database in the `stacey` account's project. The fallback is a Neon branch per job.
 
 ## Per-job containers (milestone 3)
 
@@ -436,19 +436,19 @@ Each job gets its own container from `.wisp.yml`'s `image`, with the worktree mo
 
 Wisp needs the host's Docker socket to do this. The agent never gets it.
 
-Important note: the Docker socket is root-equivalent on the NUC. For a home server that's an accepted trade **(call)**, but it's the main reason splitting into a separate runner deployable (approach 2) might be worth it at this point.
+Important note: the Docker socket is root-equivalent on the NUC. For a home server that's an accepted trade, but it's the main reason splitting into a separate runner deployable (approach 2) might be worth it at this point.
 
 ## Seeing what's running
 
-For v1, the **Temporal UI is the status page (call)**. Wisp registers three search attributes on `IssueWorkflow` - `WispRepo`, `WispIssue` and `WispPhase` - so you can filter to "everything in review" or "everything in `some-org/team-app`". A custom status page is a milestone 3 nice-to-have, not a requirement.
+For v1, the **Temporal UI is the status page**. Wisp registers three search attributes on `IssueWorkflow` - `WispRepo`, `WispIssue` and `WispPhase` - so you can filter to "everything in review" or "everything in `some-org/team-app`". A custom status page is a milestone 3 nice-to-have, not a requirement.
 
-## Testing approach (call)
+## Testing approach
 
 Testing happens at three levels:
 
 - **Unit-level.** Workflows are tested with Temporal's `TestWorkflowEnvironment` and time skipping. That makes the 5-minute debounce, the 2-minute loop and continue-as-new fast and deterministic.
 - **Seams.** GitHub access sits behind a `GitHubGateway` interface, and agent runs behind an `AgentRunner` interface. The fakes keep in-memory issues and PRs, and they write canned result files.
-- **End to end.** A throwaway sandbox repo plus a test Project on Mike's account. A low `usage-pause-at` value (say 0.05) forces a pause, to exercise pause and resume for real. Each milestone is "done" when its flow works there for real.
+- **End to end.** A throwaway sandbox repo plus a test Project on the `mike` account. A low `usage-pause-at` value (say 0.05) forces a pause, to exercise pause and resume for real. Each milestone is "done" when its flow works there for real.
 
 ## Milestones
 
@@ -457,7 +457,7 @@ The work comes in four milestones:
 1. **Happy path.** Covers the poll via Schedule, both triggers, both accounts, the blocker check, claim, the workspace, the agent run, the Java commit, push and PR, "In review", hand-back with the retry cap, the usage-limit pause and auto-resume, ntfy notifications, the secret scan, the scrubbed agent environment and the Temporal UI search attributes.
 2. **Feedback loop.** Covers handled-ID tracking, reactions, debounce, write-access checks, batched revisions, replies, CI failures, merge/close handling and continue-as-new.
 3. **Hardening.** Covers per-job containers, per-job Compose projects, the `railway` and `nuc` secret providers and fail-fast secret checks, plus an optional status page.
-4. **Later.** A bot account to replace the personal credentials. A GitHub App with webhooks for Stacey's org repos, keeping a slow reconcile poll as the safety net.
+4. **Later.** A bot account to replace the personal credentials. A GitHub App with webhooks for the `stacey` account's org repos, keeping a slow reconcile poll as the safety net.
 
 ## Open questions
 
@@ -465,7 +465,7 @@ These are known unknowns. None of them blocks starting milestone 1:
 
 - **How often `rate_limit_event` fires.** Is it once per model response, or only when usage changes? Either way the design works, but a long tool call between events could carry a run a little past 90%. The 10% headroom absorbs that. The first milestone-1 runs should log every event to find out.
 - **Reactions on review summaries.** Do they work? Handled-tracking no longer depends on them, so the only question is whether the 👀/👍 signal shows up there. If it doesn't, Wisp replies with a short comment instead.
-- **Her org's token policy.** Does the org allow fine-grained tokens? If not, she uses a classic PAT with `repo` scope.
+- **The `stacey` account's org token policy.** Does the org allow fine-grained tokens? If not, that account uses a classic PAT with `repo` scope.
 - **Railway's token scoping.** Can a token really be limited to the dev environment?
 - **Merge conflicts.** When the base branch moves on and the PR stops being mergeable, should Wisp ask the agent to rebase/merge? Left out of v1 - a human handles it.
 
@@ -474,7 +474,7 @@ These are known unknowns. None of them blocks starting milestone 1:
 The builder decides these:
 
 - The Gradle vs Maven build, and the exact project layout inside the one module.
-- How the REST client is structured internally. The API choice itself is decided: **GitHub REST only** (Mike's call, 2026-12-12), using the JDK's `HttpClient`. Projects v2 uses the `/users/{owner}/projectsV2/...` REST endpoints. **The one exception** is marking a draft PR ready for review, which only exists as the GraphQL mutation `markPullRequestReadyForReview` (Mike OK'd it on 2026-12-12). It lives in a single gateway method and nothing else uses GraphQL.
+- How the REST client is structured internally. The API choice itself is decided: **GitHub REST only**, using the JDK's `HttpClient`. Projects v2 uses the `/users/{owner}/projectsV2/...` REST endpoints. **The one exception** is marking a draft PR ready for review, which only exists as the GraphQL mutation `markPullRequestReadyForReview`. It lives in a single gateway method and nothing else uses GraphQL.
 - Exact retry and backoff policies for GitHub activities.
 - How the prompt templates are worded and stored.
 - The Compose file details, and how the `temporal` CLI is installed in its container.
