@@ -1,5 +1,6 @@
 package dev.mikeciav.wisp.safety;
 
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -12,12 +13,14 @@ public final class Markers {
 
     private static final Pattern LINE = Pattern.compile("<!-- wisp:([a-z-]+)((?: [^\\s=]+=\\S+)*) -->");
 
+    private static final Pattern ENCODED = Pattern.compile("(?:%[0-9A-Fa-f]{2})+");
+
     private Markers() {}
 
     public static String render(Marker marker) {
         // sorted for deterministic output
         String attrs = new TreeMap<>(marker.attrs()).entrySet().stream()
-                .map(e -> e.getKey() + "=" + e.getValue())
+                .map(e -> e.getKey() + "=" + encode(e.getValue()))
                 .collect(Collectors.joining(" "));
         return "<!-- wisp:" + marker.type().wireName() + (attrs.isEmpty() ? "" : " " + attrs) + " -->";
     }
@@ -46,7 +49,7 @@ public final class Markers {
         if (!rest.isEmpty()) {
             for (String pair : rest.split(" ")) {
                 int eq = pair.indexOf('=');
-                attrs.put(pair.substring(0, eq), pair.substring(eq + 1));
+                attrs.put(pair.substring(0, eq), decode(pair.substring(eq + 1)));
             }
         }
         try {
@@ -54,5 +57,25 @@ public final class Markers {
         } catch (IllegalArgumentException e) {
             return Optional.empty(); // untrusted text with an invalid attribute is not one of our markers
         }
+    }
+
+    /**
+     * Percent-encodes {@code %}, and each {@code -} that follows another {@code -}, so a value can never put
+     * {@code --} into the HTML comment: {@code a--b} renders as {@code a-%2Db}, while a date keeps its dashes.
+     */
+    static String encode(String value) {
+        return value.replace("%", "%25").replaceAll("(?<=-)-", "%2D");
+    }
+
+    /** Percent-decodes the value (runs of {@code %XX} as UTF-8), which reverses {@link #encode}. */
+    static String decode(String value) {
+        return ENCODED.matcher(value).replaceAll(m -> {
+            String run = m.group();
+            byte[] bytes = new byte[run.length() / 3];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Integer.parseInt(run.substring(3 * i + 1, 3 * i + 3), 16);
+            }
+            return Matcher.quoteReplacement(new String(bytes, StandardCharsets.UTF_8));
+        });
     }
 }

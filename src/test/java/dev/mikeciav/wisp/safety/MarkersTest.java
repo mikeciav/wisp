@@ -61,12 +61,33 @@ class MarkersTest {
                 Map.of("a--b", "v"),
                 Map.of("k", ""),
                 Map.of("k", "a b"),
-                Map.of("k", "a\tb"),
-                Map.of("k", "a--b"),
-                Map.of("k", "x-->"))) {
+                Map.of("k", "a\tb"))) {
             assertThatThrownBy(() -> new Marker(MarkerType.REPLY, bad))
                     .as(bad.toString()).isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test
+    void valuesWithDashesArePercentEncodedAndRoundTrip() {
+        Marker m = new Marker(MarkerType.WAITING_ON, Map.of("blocker", "owner/my--repo#4"));
+        String rendered = Markers.render(m);
+
+        assertThat(rendered).isEqualTo("<!-- wisp:waiting-on blocker=owner/my-%2Drepo#4 -->");
+        assertThat(rendered.substring(4, rendered.length() - 3)).doesNotContain("--");
+        assertThat(Markers.parse(rendered)).contains(m);
+        for (String value : List.of("x-->", "100%", "%2D", "a%25-b", "---", "-a-", "caf\u00e9%C3%A9")) {
+            Marker odd = new Marker(MarkerType.REPLY, Map.of("k", value));
+            assertThat(Markers.parse(Markers.render(odd))).as(value).contains(odd);
+        }
+    }
+
+    @Test
+    void singleDashesStayRawSoSpecExamplesHold() {
+        Marker paused = new Marker(MarkerType.PAUSED, Map.of("resets", "2026-12-10T08:30:00Z"));
+        assertThat(Markers.render(paused)).isEqualTo("<!-- wisp:paused resets=2026-12-10T08:30:00Z -->");
+        assertThat(Markers.parse("<!-- wisp:paused resets=2026-12-10T08:30:00Z -->")).contains(paused);
+        assertThat(Markers.render(new Marker(MarkerType.REPLY, Map.of("k", "a---b"))))
+                .isEqualTo("<!-- wisp:reply k=a-%2D%2Db -->");
     }
 
     @Test
@@ -85,7 +106,7 @@ class MarkersTest {
 
     @Test
     void parseOfInvalidAttributeLineIsEmptyNotAnException() {
-        assertThat(Markers.parse("<!-- wisp:reply a=b--c -->")).isEmpty();
+        assertThat(Markers.parse("<!-- wisp:reply a--b=c -->")).isEmpty();
     }
 
     @Test
