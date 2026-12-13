@@ -39,7 +39,7 @@
 
 ## Review Focus
 
-1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 16.
+1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 12 (`findCandidatesMergesBothTriggersIntoOneCandidate`).
 2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 16.
 3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 14.
 4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
@@ -545,10 +545,10 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
     - `IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary)`: keeps a comment iff `hasWriteAccess(author)`, cached per `(repo, login)` for 24h in memory. The body is always kept. `notPlannedBlockers` = closed blockers with `not_planned`.
     - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting (the names are also carried as the failure's details, a `List<String>`).
     - `int publishPullRequest(IssueRef issue, String account, Workspace ws, String title, String body, boolean inProgress)`: replaces `openPullRequest`. The final body is `body + "\n\nCloses #" + n`, and the final title is `"[In Progress] " + title` when `inProgress`. It scans the title and body first, then:
-      - no open PR for `ws.branch()`: opens one, as a draft when `inProgress`;
-      - an open PR exists: updates its title and body, then, if it's a draft and `!inProgress`, calls `markReadyForReview`.
+      - no open PR for `ws.branch()`: opens one, as a draft when `inProgress`. If GitHub refuses the draft with a 422 (drafts aren't available on private repos under GitHub Free), it opens a normal PR with the same `[In Progress]` title instead;
+      - an open PR exists: updates its title and body, then, if it's a draft and `!inProgress`, calls `markReadyForReview`. An open PR that's already out of draft is never turned back into one.
 
-      It returns the PR number.
+      It returns `record PublishedPr(int number, boolean draft)`, so the hand-back text can say "draft PR #m" or "PR #m" truthfully.
     - **Agent-written text is untrusted when posted** (carried from the PR #10 review). `postComment` and `publishPullRequest` neutralize `@mentions` in the text they're given (`@` followed by a login or `org/team` character becomes `@` + U+200B, so nobody gets pinged) and cap the body at 60,000 characters. Wisp's own fixed wording, such as markers, is added after neutralizing.
 - `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
 
@@ -568,6 +568,7 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
   - `loadIssueContextDropsNonCollaboratorComments`
   - `postCommentWithTokenThrowsSecretLeakAndPostsNothing` (Review Focus 5)
   - `publishOpensDraftWithInProgressPrefix`: `inProgress = true` and no open PR gives a draft titled `[In Progress] …` whose body ends with `Closes #7`.
+  - `publishFallsBackToNormalPrWhenDraftRefused`: the draft open gets a 422. A normal PR is opened with the `[In Progress]` title, and the result has `draft = false`.
   - `publishReusesDraftAndMarksReady`: an open draft exists and `inProgress = false`. The title and body are updated, `markReadyForReview` is called, and no new PR is opened.
   - `publishNeutralizesMentions`: `@octocat` in the body is posted with a zero-width space after the `@`.
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
@@ -618,9 +619,10 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
   4. Call `usageGate`. If it's non-null, `Workflow.sleep` until then.
   5. `prepareWorkspace`. Then `runSetup` if `setup` is set. Then `loadIssueContext`, `PromptBuilder.build` (pure, so it's called inside the workflow) and `runAgent`.
   6. On `DONE`: `commitAll(commitMessage)`. If nothing was committed and `!hasCommitsAhead`, do an agent hand-back with `The agent reported done but made no changes.` Otherwise `push`, `publishPullRequest(title = prTitle, body = summary, inProgress = false)`, `setStatus(IN_REVIEW)`, `notify("PR opened", …)`, `removeWorkspace`, and return `PR_OPENED`. On a continued branch, `publishPullRequest` reuses the hand-back draft and marks it ready, so there's still one PR per issue.
-  7. On `BLOCKED`: `commitAll(commitMessage, or "WIP on #<n>: waiting on a human" when it's blank)`. If `hasCommitsAhead`: `push`, then `publishPullRequest(title = the issue title, body = handback, inProgress = true)`, and the hand-back text gets a line `Work so far is in draft PR #<m>.` Then the agent hand-back with the result's `handback` text. With no commits ahead, it's just the hand-back.
+  7. On `BLOCKED`: `commitAll(commitMessage, or "WIP on #<n>: waiting on a human" when it's blank)`. If `hasCommitsAhead`: `push`, then `publishPullRequest(title = the issue title, body = handback, inProgress = true)`, and the hand-back text gets a line `Work so far is in draft PR #<m>.` (or `PR #<m>` when it isn't a draft). Then the agent hand-back with the result's `handback` text. With no commits ahead, it's just the hand-back.
+     - **The PR step is best-effort here** (found in the PR #11 review). If `push` or `publishPullRequest` fails, the agent's hand-back still gets posted, with a line saying what failed instead of the PR link (`Couldn't publish the work so far: <reason>.`, plus `It's on branch wisp/issue-<n>.` when the push succeeded). The agent's explanation must never be lost to an infra hand-back. A `SecretLeak` from either step uses the generic secret-leak text instead of the agent's hand-back, since that text may be what leaked.
   8. Wrap steps 3-7 in `try/catch (ActivityFailure e)`. Anything else becomes an infra hand-back with `What broke: <phase>` followed by the root cause message (the tail).
-     - When the root cause is `SecretLeak`, the text is `Blocked: outgoing text contained <names>. Nothing was posted or pushed.`
+     - When the root cause is `SecretLeak`, the text is `Blocked: outgoing text contained <names>. That text was not posted.` It mustn't claim nothing was pushed: on the `BLOCKED` path the branch may already be pushed when the PR body is rejected.
      - The `SecretLeak` hand-back uses `Markers` directly. Its text must never include the original summary.
 - **Agent hand-back:** `postComment(HANDBACK attempt=priorHandbacks+1, text)`, `setStatus(NEEDS_HUMAN)`, `notify`, `removeWorkspace` (if one exists). Returns `HANDED_BACK`.
 - **Infra hand-back:** the same, but with the marker `INFRA_FAILURE`. It never opens or touches a PR, since the agent didn't decide anything.
@@ -630,6 +632,7 @@ Added 2026-12-12 for the draft-PR hand-back (Mike). Task 11 used to be the GitHu
   - `happyPathOpensPrAndMovesToInReview`: verifies the order `setStatus(IN_PROGRESS)` → `prepareWorkspace` → `runAgent` → `commitAll` → `push` → `publishPullRequest(inProgress = false)` → `setStatus(IN_REVIEW)`. Result `PR_OPENED`.
   - `blockerAtClaimUnclaimsAndPostsWaitingOn`: `setStatus(READY)` and `postWaitingOnOnce`. Result `UNCLAIMED`, and `runAgent` is never called.
   - `blockedOutcomeHandsBackWithAttemptMarker`: `priorHandbacks = 1` gives a marker with `attempt=2` and `NEEDS_HUMAN`. With no commits ahead, nothing is pushed and no PR is touched.
+  - `blockedPrFailureStillPostsAgentHandback`: `publishPullRequest` throws a non-leak failure. The posted hand-back has the agent's text plus the `Couldn't publish` line, with an `HANDBACK` marker (not `INFRA_FAILURE`).
   - `blockedWithChangesOpensDraftAndHandsBack`: `hasCommitsAhead` is true. Expect `push`, then `publishPullRequest(title = issue title, inProgress = true)`, then the hand-back comment mentioning the draft PR number.
   - `doneWithoutChangesHandsBack`
   - `agentFailureTwiceGivesInfraHandback`: `runAgent` throws `AgentRunFailed` on both attempts. Expect an `INFRA_FAILURE` marker, `NEEDS_HUMAN`, and it's called exactly 2 times (Review Focus 3).
