@@ -33,5 +33,5 @@ RUN useradd --create-home --shell /usr/sbin/nologin agent
 COPY --from=build /build/target/wisp-*.jar /app/wisp.jar
 COPY deploy/entrypoint.sh /app/entrypoint.sh
 # Wisp runs as root (it needs setpriv); the agent runs as the unprivileged user "agent".
-# tini is PID 1 so orphaned processes get reaped in plain Docker as well as on Fly.
-ENTRYPOINT ["/usr/bin/tini","--","/app/entrypoint.sh"]
+# tini runs as PID 1 in plain Docker; -s makes it a subreaper, so orphans still get reaped when it is not PID 1 (Fly).
+ENTRYPOINT ["/usr/bin/tini","-s","--","/app/entrypoint.sh"]

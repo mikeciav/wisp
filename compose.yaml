@@ -20,7 +20,7 @@ services:
       - --search-attribute
       - WispPhase=Keyword
     ports:
-      - "8233:8233"
+      - "127.0.0.1:8233:8233"
     volumes:
       - ${WISP_ROOT:-/srv/wisp}/temporal:/data
     healthcheck:

@@ -22,9 +22,12 @@ mkdir -p "${WISP_ROOT:-/srv/wisp}/credentials"
 cd "${WISP_ROOT:-/srv/wisp}/credentials"
 read -rs -p "token: " T && printf '%s' "$T" > mike_github_pat; unset T    # then mike_claude_token, stacey_github_pat, stacey_claude_token
 chmod 600 *
+sudo chown root:root *    # Linux only - skip on a Mac, which has no root group
 ```
 
-Note that `read -s` keeps the token out of your terminal and your shell history, and `printf` is a shell builtin, so it never shows up in the process list either. Wisp runs as root inside the container, so `600` is enough for it to read the files. Don't put these files in the repo.
+Important note: the files must belong to `root:root`, mode `600`. Wisp runs as root inside the container, so it can still read them. The agent runs as uid 1001, which can match a real user on the host, so a token file owned by that uid would be readable by that user. The credentials folder itself can stay as it is (`mkdir` gives it your ownership and `755`), since only the files hold secrets.
+
+Note that `read -s` keeps the token out of your terminal and your shell history, and `printf` is a shell builtin, so it never shows up in the process list either. Don't put these files in the repo.
 
 ## 2. Creating the folders
 
@@ -57,17 +60,24 @@ docker compose up -d --build
 docker compose logs -f wisp
 ```
 
-`wisp` waits for `temporal` to pass its healthcheck, so the first start takes a few seconds longer. In the logs you should see the `self-check` lines, one per part, each ending in `ok`:
+`wisp` waits for `temporal` to pass its healthcheck, so the first start takes a few seconds longer. In the logs you should see the `self-check` lines, then the workers and the schedule:
 
 ```
 runtime directories ready repos=/srv/wisp/repos work=/srv/wisp/work agentHomes=/srv/wisp/agent-homes
+self-check github ok account=mike login=<your GitHub login>
+self-check project ok account=mike statusOptions=[...] missing=[]
+self-check temporal ok target=temporal:7233 serverVersion=...
 temporal workers started queues=wisp,wisp-agent
 schedule wisp-poll created every=PT2M
 ```
 
-A WARN line starting with `self-check <part> FAILED` names the part that broke, without the token. A missing or too short token file stops Wisp at startup with `IllegalStateException: Account 'mike': github-token-file ...`, and `restart: unless-stopped` then keeps retrying until you fix the file.
+The `project` line only appears for accounts that have a Project configured. On later starts the last line says `updated` instead of `created`. A WARN line starting with `self-check <part> FAILED` names the part that broke, without the token. A missing or too short token file stops Wisp at startup with `IllegalStateException: Account 'mike': github-token-file ...`, and `restart: unless-stopped` then keeps retrying until you fix the file.
 
-Open the Temporal UI at `http://localhost:8233`. A `poll-...` workflow should appear every two minutes, and the `wisp-poll` schedule is listed under Schedules. Note that the UI has no authentication, so on the NUC keep port 8233 on your LAN only.
+Open the Temporal UI at `http://localhost:8233`. A `poll-...` workflow should appear every two minutes, and the `wisp-poll` schedule is listed under Schedules. The UI has no authentication, so `compose.yaml` publishes it on `127.0.0.1` only. To reach it from another machine, open an SSH tunnel and browse to `http://localhost:8233` on that machine:
+
+```bash
+ssh -L 8233:localhost:8233 you@nuc    # replace with your user and the NUC's hostname
+```
 
 ## 5. After a pause or a hand-back
 
