@@ -40,7 +40,7 @@
 ## Review Focus
 
 1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 12 (`findCandidatesMergesBothTriggersIntoOneCandidate`).
-2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 15.
+2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 14.
 3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 13.
 4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
 5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 12 and 13.
@@ -97,7 +97,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `spring-boot-maven-plugin` and `maven-enforcer-plugin` (`requireJavaVersion [25,)`)
 
   Ignore `target/` and `*.env`. Then run `./mvnw dependency:tree`. Expected: one version each of `jackson-databind`, `guava` and `micrometer-core`.
-- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 16, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 15, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
 - [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
 - [ ] **Step 4:** Run `./mvnw test`. Expected: PASS (the enforcer passes on Java 25).
 - [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Maven + Spring Boot + Temporal skeleton"`.
@@ -125,7 +125,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
     - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
-  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 16's `ScheduleBootstrap`) runs.
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 15's `ScheduleBootstrap`) runs.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
@@ -309,7 +309,7 @@ The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NU
   - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
   - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
 - **`application-fly.yml`:**
-  - `spring.main.keep-alive: true` keeps the JVM up until Task 16's workers do.
+  - `spring.main.keep-alive: true` keeps the JVM up until Task 15's workers do.
   - `wisp.self-check.enabled: true`.
   - One account, `mike`, with token files at the paths above, `ntfy-topic: wisp-mike`, `repos: [mikeciav/wisp]` and `project: {owner: mikeciav, number: 1}`. That project is read-only for the smoke test.
   - Paths stay at the defaults (`/srv/wisp/...`).
@@ -598,7 +598,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
     - Why the extra 5 minutes: the activities enforce `runTimeout` (and 5m for the summary) themselves, then spend up to about 50s killing and sweeping the process group. Temporal's timeout must fire later, or the clear `AgentTimedOut`/`SetupFailed` reason is lost (found in the PR #10 review).
 
   Agent timeouts come from `IssueWorkflowInput`.
-- Flow (this task covers everything except pause, which is Task 14):
+- Flow (this task covers everything except pause, which is Task 16):
   1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
   2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
   3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
@@ -631,7 +631,67 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 14: IssueWorkflow - usage pause and auto-resume
+### Task 14: PollWorkflow
+
+**Files:**
+- Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
+- Test: `workflow/PollWorkflowTest.java`, `workflow/PollActivitiesImplTest.java`
+
+**Interfaces:**
+- Consumes: `GitHubActivities.findCandidates/checkEligibility/postWaitingOnOnce/markCapReached`, `IssueWorkflowInput`
+- Produces:
+  - `@WorkflowInterface PollWorkflow` with `@WorkflowMethod void poll()`
+  - `@ActivityInterface PollActivities`:
+    - `PollSettings settings()`, where `record PollSettings(List<String> accounts, boolean autoResume, double usagePauseAt, Duration runTimeout, Duration heartbeatTimeout)`
+    - `void startIssueWorkflow(IssueWorkflowInput input)`: uses the `WorkflowClient` with ID `input.candidate().issue().workflowId()`, task queue `wisp`, and `WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE`. It catches `WorkflowExecutionAlreadyStarted` and returns normally.
+- Flow: for each account, for each candidate, call `checkEligibility`:
+  - `ELIGIBLE`: call `startIssueWorkflow` with `priorHandbacks = handbacks`.
+  - `BLOCKED`: call `postWaitingOnOnce`.
+  - `CAP_REACHED`: call `markCapReached`.
+  - `NOT_OPTED_IN`: skip.
+
+  One candidate's activity failure is logged (`Workflow.getLogger`) and doesn't stop the rest of the poll.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.**
+  - `PollWorkflowTest.routesEachEligibilityKind`: four candidates with the four kinds. Each gets the right single call.
+  - `PollWorkflowTest.oneFailingCandidateDoesNotStopOthers`
+  - `PollActivitiesImplTest.alreadyRunningIsSwallowed`: start the workflow twice in a `TestWorkflowEnvironment` with a stub `IssueWorkflow` that blocks on `Workflow.await`. The second call returns normally, and there's one execution (Review Focus 2).
+  - `PollActivitiesImplTest.closedRunCanBeStartedAgain`: after the first completes, a second start creates a new run under the same ID.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: PollWorkflow and workflow starter`.
+
+---
+
+### Task 15: Temporal wiring - workers and schedule
+
+**Files:**
+- Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
+- Modify: `src/main/resources/application.yml`
+- Test: `temporal/TemporalWorkersTest.java`, `temporal/ScheduleBootstrapTest.java`
+
+**Interfaces:**
+- Consumes: every workflow and activity implementation
+- Produces:
+  - `TemporalWorkers` (`@Configuration`). It uses the starter only for the `WorkflowClient`/connection (`spring.temporal.connection.target`, default `temporal:7233`), and builds its own `WorkerFactory` with two workers:
+    - `wisp`: `PollWorkflowImpl`, `IssueWorkflowImpl`, `GitHubActivitiesImpl`, `GitActivitiesImpl`, `LogNotifyActivities`, `UsageActivitiesImpl` and `PollActivitiesImpl`.
+    - `wisp-agent`: `AgentActivitiesImpl` with `WorkerOptions.setMaxConcurrentActivityExecutionSize(agent.maxConcurrent)`.
+
+    Expose `static WorkerOptions agentWorkerOptions(int max)` for the test. The factory starts on `ApplicationReadyEvent`, unless `wisp.workers.enabled=false` (as in tests).
+  - `ScheduleBootstrap` (`ApplicationRunner`): creates the schedule `wisp-poll`, or updates it if it exists. It starts `PollWorkflow` on `wisp` every `pollInterval`, with `ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_SKIP` and workflow ID prefix `poll`.
+
+- [ ] **Step 1:** Implement. Set `wisp.workers.enabled: false` in the test profile so `WispApplicationTest` still passes.
+- [ ] **Step 2: Write the tests.**
+  - `TemporalWorkersTest.agentQueueCappedAtConfiguredMax`: `agentWorkerOptions(2).getMaxConcurrentActivityExecutionSize() == 2`.
+  - `ScheduleBootstrapTest.createsThenUpdatesSchedule`: a mocked `ScheduleClient`. On the first run `getHandle().describe()` throws `ScheduleNotFoundException`, so `createSchedule` is called with the skip policy and a 2m interval. On the second run it exists, so `update` is called.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: the whole suite PASSES.
+- [ ] **Step 4: Commit** with `feat: two-queue workers and poll schedule`.
+
+---
+
+### Task 16: IssueWorkflow - usage pause and auto-resume
+
+The poller and the worker wiring come before pause so Wisp can be tested live on Fly sooner. Until this task lands, a paused run gets an infra hand-back.
 
 **Files:**
 - Modify: `workflow/IssueWorkflowImpl.java`
@@ -664,64 +724,6 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
 - [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 13 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
-
----
-
-### Task 15: PollWorkflow
-
-**Files:**
-- Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
-- Test: `workflow/PollWorkflowTest.java`, `workflow/PollActivitiesImplTest.java`
-
-**Interfaces:**
-- Consumes: `GitHubActivities.findCandidates/checkEligibility/postWaitingOnOnce/markCapReached`, `IssueWorkflowInput`
-- Produces:
-  - `@WorkflowInterface PollWorkflow` with `@WorkflowMethod void poll()`
-  - `@ActivityInterface PollActivities`:
-    - `PollSettings settings()`, where `record PollSettings(List<String> accounts, boolean autoResume, double usagePauseAt, Duration runTimeout, Duration heartbeatTimeout)`
-    - `void startIssueWorkflow(IssueWorkflowInput input)`: uses the `WorkflowClient` with ID `input.candidate().issue().workflowId()`, task queue `wisp`, and `WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE`. It catches `WorkflowExecutionAlreadyStarted` and returns normally.
-- Flow: for each account, for each candidate, call `checkEligibility`:
-  - `ELIGIBLE`: call `startIssueWorkflow` with `priorHandbacks = handbacks`.
-  - `BLOCKED`: call `postWaitingOnOnce`.
-  - `CAP_REACHED`: call `markCapReached`.
-  - `NOT_OPTED_IN`: skip.
-
-  One candidate's activity failure is logged (`Workflow.getLogger`) and doesn't stop the rest of the poll.
-
-- [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the tests.**
-  - `PollWorkflowTest.routesEachEligibilityKind`: four candidates with the four kinds. Each gets the right single call.
-  - `PollWorkflowTest.oneFailingCandidateDoesNotStopOthers`
-  - `PollActivitiesImplTest.alreadyRunningIsSwallowed`: start the workflow twice in a `TestWorkflowEnvironment` with a stub `IssueWorkflow` that blocks on `Workflow.await`. The second call returns normally, and there's one execution (Review Focus 2).
-  - `PollActivitiesImplTest.closedRunCanBeStartedAgain`: after the first completes, a second start creates a new run under the same ID.
-- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
-- [ ] **Step 4: Commit** with `feat: PollWorkflow and workflow starter`.
-
----
-
-### Task 16: Temporal wiring - workers and schedule
-
-**Files:**
-- Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
-- Modify: `src/main/resources/application.yml`
-- Test: `temporal/TemporalWorkersTest.java`, `temporal/ScheduleBootstrapTest.java`
-
-**Interfaces:**
-- Consumes: every workflow and activity implementation
-- Produces:
-  - `TemporalWorkers` (`@Configuration`). It uses the starter only for the `WorkflowClient`/connection (`spring.temporal.connection.target`, default `temporal:7233`), and builds its own `WorkerFactory` with two workers:
-    - `wisp`: `PollWorkflowImpl`, `IssueWorkflowImpl`, `GitHubActivitiesImpl`, `GitActivitiesImpl`, `LogNotifyActivities`, `UsageActivitiesImpl` and `PollActivitiesImpl`.
-    - `wisp-agent`: `AgentActivitiesImpl` with `WorkerOptions.setMaxConcurrentActivityExecutionSize(agent.maxConcurrent)`.
-
-    Expose `static WorkerOptions agentWorkerOptions(int max)` for the test. The factory starts on `ApplicationReadyEvent`, unless `wisp.workers.enabled=false` (as in tests).
-  - `ScheduleBootstrap` (`ApplicationRunner`): creates the schedule `wisp-poll`, or updates it if it exists. It starts `PollWorkflow` on `wisp` every `pollInterval`, with `ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_SKIP` and workflow ID prefix `poll`.
-
-- [ ] **Step 1:** Implement. Set `wisp.workers.enabled: false` in the test profile so `WispApplicationTest` still passes.
-- [ ] **Step 2: Write the tests.**
-  - `TemporalWorkersTest.agentQueueCappedAtConfiguredMax`: `agentWorkerOptions(2).getMaxConcurrentActivityExecutionSize() == 2`.
-  - `ScheduleBootstrapTest.createsThenUpdatesSchedule`: a mocked `ScheduleClient`. On the first run `getHandle().describe()` throws `ScheduleNotFoundException`, so `createSchedule` is called with the skip policy and a 2m interval. On the second run it exists, so `update` is called.
-- [ ] **Step 3:** Run `./mvnw test`. Expected: the whole suite PASSES.
-- [ ] **Step 4: Commit** with `feat: two-queue workers and poll schedule`.
 
 ---
 
@@ -766,7 +768,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ### Task 18 (optional, deferred): Overnight shutdown on Fly when idle
 
-Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 15 and 16, if at all.
+Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 14 and 15, if at all.
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).

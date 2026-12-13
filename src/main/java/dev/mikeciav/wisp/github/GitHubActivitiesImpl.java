@@ -144,7 +144,7 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                         continue;
                     }
                     onBoard.add(item.issue());
-                    if (item.open() && ready.equals(item.status())) {
+                    if (item.open() && ProjectMeta.sameName(ready, item.status())) {
                         found.computeIfAbsent(item.issue(), r -> EnumSet.noneOf(TriggerSignal.class));
                     }
                 }
@@ -295,7 +295,7 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                 }
                 String inProgress = project.nameFor(WorkStatus.IN_PROGRESS);
                 return boardItem(token, projectMeta(account, token), issue)
-                        .map(i -> inProgress.equals(i.status()))
+                        .map(i -> ProjectMeta.sameName(inProgress, i.status()))
                         .orElse(false);
             }
             return true;

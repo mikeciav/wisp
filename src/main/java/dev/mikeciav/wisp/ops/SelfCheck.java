@@ -77,7 +77,7 @@ public class SelfCheck {
             List<String> missing = new ArrayList<>();
             for (WorkStatus status : WorkStatus.values()) {
                 String configured = project.nameFor(status);
-                if (!meta.optionIdsByName().containsKey(configured)) {
+                if (meta.boardName(configured).isEmpty()) {
                     missing.add(configured);
                 }
             }

@@ -243,7 +243,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     @Override
     public ProjectMeta projectMeta(String token, String owner, int number, String statusField) {
         for (JsonNode f : paginate(token, baseUrl + projectPath(owner, number) + "/fields?per_page=100")) {
-            if (!"single_select".equals(f.path("data_type").asText()) || !statusField.equals(f.path("name").asText())) {
+            if (!"single_select".equals(f.path("data_type").asText()) || !ProjectMeta.sameName(statusField, f.path("name").asText())) {
                 continue;
             }
             Map<String, String> options = new LinkedHashMap<>();
@@ -278,7 +278,7 @@ public class HttpGitHubGateway implements GitHubGateway {
     @Override
     public List<IssueRef> projectIssuesWithStatus(String token, ProjectMeta meta, String statusName) {
         return projectItems(token, meta).stream()
-                .filter(i -> i.open() && statusName.equals(i.status()))
+                .filter(i -> i.open() && ProjectMeta.sameName(statusName, i.status()))
                 .map(ProjectItem::issue)
                 .toList();
     }
@@ -294,7 +294,7 @@ public class HttpGitHubGateway implements GitHubGateway {
 
     @Override
     public void setProjectStatus(String token, ProjectMeta meta, long itemId, String statusName) {
-        String optionId = meta.optionIdsByName().get(statusName);
+        String optionId = meta.optionId(statusName).orElse(null);
         if (optionId == null) {
             throw new IllegalArgumentException("Project " + meta.owner() + "/" + meta.number()
                     + " has no Status option named '" + statusName + "'");
