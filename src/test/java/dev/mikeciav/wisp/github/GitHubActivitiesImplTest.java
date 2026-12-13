@@ -194,7 +194,7 @@ class GitHubActivitiesImplTest {
 
         assertThat(gh.posted).hasSize(1);
         String markerLine = gh.posted.getFirst().lines().findFirst().orElseThrow();
-        assertThat(markerLine).isEqualTo("<!-- wisp:waiting-on blocker=owner/my%2D%2Drepo#4 -->");
+        assertThat(markerLine).isEqualTo("<!-- wisp:waiting-on blocker=owner/my-%2Drepo#4 -->");
         assertThat(Markers.parse(gh.posted.getFirst()).map(m -> m.attrs().get("blocker"))).contains("owner/my--repo#4");
     }
 

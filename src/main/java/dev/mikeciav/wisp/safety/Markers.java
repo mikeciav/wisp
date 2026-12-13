@@ -1,5 +1,6 @@
 package dev.mikeciav.wisp.safety;
 
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -12,7 +13,7 @@ public final class Markers {
 
     private static final Pattern LINE = Pattern.compile("<!-- wisp:([a-z-]+)((?: [^\\s=]+=\\S+)*) -->");
 
-    private static final Pattern ENCODED = Pattern.compile("%(25|2[Dd])");
+    private static final Pattern ENCODED = Pattern.compile("(?:%[0-9A-Fa-f]{2})+");
 
     private Markers() {}
 
@@ -58,13 +59,23 @@ public final class Markers {
         }
     }
 
-    /** Percent-encodes {@code %} and {@code -}, so a value can never put {@code --} into the HTML comment. */
+    /**
+     * Percent-encodes {@code %}, and each {@code -} that follows another {@code -}, so a value can never put
+     * {@code --} into the HTML comment: {@code a--b} renders as {@code a-%2Db}, while a date keeps its dashes.
+     */
     static String encode(String value) {
-        return value.replace("%", "%25").replace("-", "%2D");
+        return value.replace("%", "%25").replaceAll("(?<=-)-", "%2D");
     }
 
-    /** Reverses {@link #encode}. Other {@code %} sequences, and a raw {@code -}, are kept as written. */
+    /** Percent-decodes the value (runs of {@code %XX} as UTF-8), which reverses {@link #encode}. */
     static String decode(String value) {
-        return ENCODED.matcher(value).replaceAll(m -> m.group(1).equals("25") ? "%" : "-");
+        return ENCODED.matcher(value).replaceAll(m -> {
+            String run = m.group();
+            byte[] bytes = new byte[run.length() / 3];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Integer.parseInt(run.substring(3 * i + 1, 3 * i + 3), 16);
+            }
+            return Matcher.quoteReplacement(new String(bytes, StandardCharsets.UTF_8));
+        });
     }
 }

@@ -8,7 +8,8 @@ import java.util.regex.Pattern;
 /**
  * Attribute keys and values must be non-empty and contain no whitespace. Keys also cannot contain {@code --}
  * (which would end the HTML comment) or {@code =}. Values may contain anything else: {@link Markers#render}
- * percent-encodes {@code %} and {@code -} in them, so a value never puts {@code --} into the comment.
+ * percent-encodes {@code %}, and each {@code -} that follows another {@code -}, in them, so a value never puts
+ * {@code --} into the comment.
  */
 public record Marker(MarkerType type, Map<String, String> attrs) {
 
