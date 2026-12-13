@@ -213,24 +213,28 @@ public class HttpGitHubGateway implements GitHubGateway {
         JsonNode errors = result.path("errors");
         if (errors.isArray() && !errors.isEmpty()) {
             List<String> messages = new ArrayList<>();
+            boolean rateLimited = false;
             for (JsonNode e : errors) {
                 messages.add(e.path("message").asText("unknown error"));
+                rateLimited |= "RATE_LIMITED".equals(e.path("type").asText());
             }
-            throw graphqlFailure(token, r, String.join("; ", messages));
+            throw graphqlFailure(token, r, String.join("; ", messages), rateLimited);
         }
         JsonNode isDraft = result.path("data").path("markPullRequestReadyForReview").path("pullRequest")
                 .path("isDraft");
         if (!isDraft.isBoolean() || isDraft.asBoolean()) {
-            throw graphqlFailure(token, r, "pull request is still a draft");
+            throw graphqlFailure(token, r, "pull request is still a draft", false);
         }
     }
 
-    private static GitHubException graphqlFailure(String token, HttpResponse<String> r, String text) {
+    private static GitHubException graphqlFailure(String token, HttpResponse<String> r, String text,
+                                                  boolean rateLimited) {
         String message = "GraphQL markPullRequestReadyForReview failed: " + text;
         if (token != null && !token.isEmpty()) {
             message = message.replace(token, "[redacted]");
         }
-        return new GitHubException(r.statusCode(), message,
+        // GraphQL reports rate limiting inside a 200; surface it as 429 so isRateLimited() holds.
+        return new GitHubException(rateLimited ? 429 : r.statusCode(), message,
                 r.headers().firstValue("Retry-After").orElse(null),
                 r.headers().firstValue("x-ratelimit-remaining").orElse(null),
                 r.headers().firstValue("x-ratelimit-reset").orElse(null));

@@ -86,12 +86,20 @@ class HttpGitHubGatewayPullRequestTest {
     @Test
     void markReadyForReviewThrowsOnGraphqlErrors() {
         stub.queue("POST", "/graphql", 200,
-                "{\"errors\":[{\"message\":\"Could not resolve {{authorization}}\"}],\"data\":null}");
+                "{\"errors\":[{\"message\":\"Could not resolve token " + T + " here\"}],\"data\":null}");
         assertThatThrownBy(() -> gh.markReadyForReview(T, "PR_abc"))
                 .isInstanceOfSatisfying(GitHubException.class, e -> {
-                    assertThat(e.getMessage()).doesNotContain(T).contains("Could not resolve");
+                    assertThat(e.getMessage()).doesNotContain(T).contains("Could not resolve token [redacted] here");
                     assertThat(e.body()).doesNotContain(T);
                 });
+    }
+
+    @Test
+    void markReadyForReviewReportsGraphqlRateLimit() {
+        stub.queue("POST", "/graphql", 200,
+                "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}]}");
+        assertThatThrownBy(() -> gh.markReadyForReview(T, "PR_abc"))
+                .isInstanceOfSatisfying(GitHubException.class, e -> assertThat(e.isRateLimited()).isTrue());
     }
 
     @Test
