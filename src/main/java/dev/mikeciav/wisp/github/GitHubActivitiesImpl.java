@@ -161,6 +161,17 @@ public class GitHubActivitiesImpl implements GitHubActivities {
         });
     }
 
+    /**
+     * Decides whether Wisp may start work on a candidate issue. The checks run in this order, and the first one
+     * that applies wins:
+     * <ol>
+     *   <li>The repo has no {@code .wisp.yml}: the repo hasn't opted in ({@code NOT_OPTED_IN}).</li>
+     *   <li>Wisp has already handed the issue back {@code wisp.retries.max-handbacks} times. Only this account's
+     *       own hand-back comments count, not infra failures or anyone else's comments ({@code CAP_REACHED}).</li>
+     *   <li>The issue is blocked by at least one open issue ({@code BLOCKED}, with the blockers).</li>
+     *   <li>Otherwise the issue is ready to work on ({@code ELIGIBLE}).</li>
+     * </ol>
+     */
     @Override
     public Eligibility checkEligibility(Candidate c) {
         return guard(() -> {
