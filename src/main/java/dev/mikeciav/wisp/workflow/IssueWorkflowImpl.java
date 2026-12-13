@@ -23,7 +23,9 @@ import dev.mikeciav.wisp.safety.MarkerType;
 import dev.mikeciav.wisp.safety.SecretLeak;
 import io.temporal.failure.ActivityFailure;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.failure.CanceledFailure;
 import io.temporal.failure.TimeoutFailure;
+import io.temporal.workflow.CancellationScope;
 import io.temporal.workflow.Workflow;
 import java.time.Duration;
 import java.time.Instant;
@@ -42,16 +44,20 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     static final String NO_CONFIG = "No .wisp.yml found.";
     static final String NEEDS_M3 = "This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).";
     static final String NO_CHANGES = "The agent reported done but made no changes.";
+    static final String CANCELLED = "The run was cancelled.";
 
     private final GitHubActivities gitHub = ActivityStubs.gitHub();
     private final GitActivities git = ActivityStubs.git();
     private final UsageActivities usage = ActivityStubs.usage();
     private final NotifyActivities notifier = ActivityStubs.notifier();
+    private final GitHubActivities patientGitHub = ActivityStubs.patientGitHub();
 
     private IssueWorkflowInput input;
     private IssueRef issue;
     private String account;
     private Workspace workspace;
+    /** Set once the DONE path has pushed, so a later failure can say where the work is. */
+    private String pushedBranch;
     /** The step in progress, named for a human reading an infra hand-back. */
     private String step = "claiming the issue";
 
@@ -80,7 +86,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 config = gitHub.readRepoConfig(issue, account);
             } catch (ActivityFailure e) {
                 if (hasType(e, GitHubActivitiesImpl.INVALID_REPO_CONFIG)) {
-                    return infraHandBack("This repo's .wisp.yml couldn't be parsed.\n\n" + causeMessage(e));
+                    return infraHandBack("This repo's .wisp.yml couldn't be parsed.\n\n" + fenced(causeMessage(e)));
                 }
                 throw e;
             }
@@ -126,13 +132,37 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 case PAUSED -> infraHandBack("What broke: running the agent\n\n"
                         + "The run stopped at the usage limit before the agent finished.");
             };
-        } catch (ActivityFailure e) {
+        } catch (ActivityFailure | CanceledFailure e) {
+            if (cancelRequested()) {
+                // The hand-back runs detached, so it still happens; the workflow then ends as cancelled.
+                infraHandBack(CANCELLED);
+                throw canceledFailure(e);
+            }
+            if (e instanceof CanceledFailure cancelled) {
+                throw cancelled;
+            }
+            String branchLine = pushedBranch == null ? "" : "\n\nThe work is on branch " + pushedBranch + ".";
             List<String> leaked = leakedNames(e);
             if (leaked != null) {
-                return infraHandBack(leakText(leaked));
+                return infraHandBack(leakText(leaked) + branchLine);
             }
-            return infraHandBack("What broke: " + step + "\n\n" + fenced(causeMessage(e)));
+            return infraHandBack("What broke: " + step + "\n\n" + fenced(causeMessage((ActivityFailure) e))
+                    + branchLine);
         }
+    }
+
+    private static boolean cancelRequested() {
+        return CancellationScope.current().isCancelRequested();
+    }
+
+    /** The CanceledFailure in the chain, so the workflow ends as cancelled rather than failed. */
+    private static CanceledFailure canceledFailure(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof CanceledFailure cancelled) {
+                return cancelled;
+            }
+        }
+        return new CanceledFailure(CANCELLED);
     }
 
     private IssueResult unclaim(List<IssueRef> blockers) {
@@ -152,17 +182,28 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         }
         step = "pushing the branch";
         git.push(workspace, account);
+        pushedBranch = workspace.branch();
         step = "opening the pull request";
         // On a continued branch this updates the hand-back draft and marks it ready, so the issue keeps one PR.
         PublishedPr pr = gitHub.publishPullRequest(issue, account, workspace,
                 orDefault(outcome.prTitle(), "Resolve #" + issue.number()), outcome.summary(), false);
-        step = "moving the issue to In review";
-        gitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.IN_REVIEW);
+        // The work is done once the PR is open, so nothing after this point hands the issue back, and the rest
+        // runs detached so a cancellation can't strand the issue between "PR open" and "In review".
+        Workflow.newDetachedCancellationScope(() -> afterPrOpened(pr)).run();
+        return IssueResult.PR_OPENED;
+    }
+
+    private void afterPrOpened(PublishedPr pr) {
         phase(SearchAttrs.IN_REVIEW);
+        try {
+            patientGitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.IN_REVIEW);
+        } catch (ActivityFailure e) {
+            log.error("PR #{} is open, but {} could not be moved to In review: {}", pr.number(), issue,
+                    causeMessage(e));
+        }
         notifyQuietly("PR opened", issue.repoFullName() + "#" + issue.number() + ": PR #" + pr.number()
                 + " is ready for review.", prUrl(pr.number()));
         removeWorkspaceQuietly();
-        return IssueResult.PR_OPENED;
     }
 
     /**
@@ -187,6 +228,9 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 workLine = "Work so far is in " + (pr.draft() ? "draft PR #" : "PR #") + pr.number() + ".";
             }
         } catch (ActivityFailure e) {
+            if (cancelRequested()) {
+                throw e;
+            }
             String branchLine = pushed ? " It's on branch " + workspace.branch() + "." : "";
             List<String> leaked = leakedNames(e);
             if (leaked != null) {
@@ -210,32 +254,37 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     }
 
     /**
-     * Each step is attempted even when an earlier one fails, so the issue still lands in NEEDS_HUMAN when the
-     * comment can't be posted. A comment rejected for a secret is replaced with the generic secret-leak text.
+     * Runs detached, so a cancellation can't interrupt it halfway. The comment and the status move use the patient
+     * stub, so a GitHub outage delays them rather than dropping them. Each step is still attempted when an earlier
+     * one ultimately fails, so the issue lands in NEEDS_HUMAN even when the comment can't be posted. A comment
+     * rejected for a secret is replaced with the generic secret-leak text.
      */
     private IssueResult handBack(Marker marker, String text) {
-        phase(SearchAttrs.HANDED_BACK);
-        try {
-            gitHub.postComment(issue, account, marker, text);
-        } catch (ActivityFailure e) {
-            List<String> leaked = leakedNames(e);
-            if (leaked != null) {
-                try {
-                    gitHub.postComment(issue, account, marker, leakText(leaked));
-                } catch (ActivityFailure again) {
-                    log.warn("Could not post the hand-back comment on {}", issue, again);
+        Workflow.newDetachedCancellationScope(() -> {
+            phase(SearchAttrs.HANDED_BACK);
+            try {
+                patientGitHub.postComment(issue, account, marker, text);
+            } catch (ActivityFailure e) {
+                List<String> leaked = leakedNames(e);
+                if (leaked != null) {
+                    try {
+                        patientGitHub.postComment(issue, account, marker, leakText(leaked));
+                    } catch (ActivityFailure again) {
+                        log.error("Could not post the hand-back comment on {}: {}", issue, causeMessage(again));
+                    }
+                } else {
+                    log.error("Could not post the hand-back comment on {}: {}", issue, causeMessage(e));
                 }
-            } else {
-                log.warn("Could not post the hand-back comment on {}", issue, e);
             }
-        }
-        try {
-            gitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.NEEDS_HUMAN);
-        } catch (ActivityFailure e) {
-            log.warn("Could not move {} to needs-human", issue, e);
-        }
-        notifyQuietly("Handed back", issue.repoFullName() + "#" + issue.number() + " needs a human.", issueUrl());
-        removeWorkspaceQuietly();
+            try {
+                patientGitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.NEEDS_HUMAN);
+            } catch (ActivityFailure e) {
+                log.error("Could not move {} to needs-human: {}", issue, causeMessage(e));
+            }
+            notifyQuietly("Handed back", issue.repoFullName() + "#" + issue.number() + " needs a human.",
+                    issueUrl());
+            removeWorkspaceQuietly();
+        }).run();
         return IssueResult.HANDED_BACK;
     }
 
@@ -307,8 +356,14 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         return null;
     }
 
-    /** The message of what failed inside the activity: its own failure text, or what timed out. */
+    /** The message of what failed inside the activity, or {@code (no details)} when there is none. */
     static String causeMessage(ActivityFailure e) {
+        String message = rawCauseMessage(e);
+        return message == null || message.isBlank() ? "(no details)" : message;
+    }
+
+    /** The activity's own failure text, or what timed out. */
+    private static String rawCauseMessage(ActivityFailure e) {
         Throwable cause = e.getCause();
         if (cause instanceof ApplicationFailure af) {
             return af.getOriginalMessage();

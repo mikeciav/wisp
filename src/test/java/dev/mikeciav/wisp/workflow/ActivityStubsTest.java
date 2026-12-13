@@ -40,6 +40,20 @@ class ActivityStubsTest {
     }
 
     @Test
+    void patientGitHubRetriesForADayWithCappedBackoff() {
+        ActivityOptions options = ActivityStubs.patientGitHubOptions();
+
+        assertThat(options.getStartToCloseTimeout()).isEqualTo(Duration.ofMinutes(1));
+        assertThat(options.getScheduleToCloseTimeout()).isEqualTo(Duration.ofHours(24));
+        assertThat(options.getRetryOptions().getMaximumAttempts()).isZero();
+        assertThat(options.getRetryOptions().getInitialInterval()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(options.getRetryOptions().getBackoffCoefficient()).isEqualTo(2.0);
+        assertThat(options.getRetryOptions().getMaximumInterval()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(options.getRetryOptions().getDoNotRetry())
+                .containsExactlyInAnyOrder("SecretLeak", "GitHubRejected");
+    }
+
+    @Test
     void gitAndSummaryOptions() {
         assertThat(ActivityStubs.gitOptions().getStartToCloseTimeout()).isEqualTo(Duration.ofMinutes(10));
         assertThat(ActivityStubs.gitOptions().getRetryOptions().getMaximumAttempts()).isEqualTo(3);

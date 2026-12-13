@@ -42,6 +42,25 @@ public final class ActivityStubs {
                 .build();
     }
 
+    /**
+     * For calls that must eventually land, such as the hand-back comment and status moves: a GitHub outage delays
+     * them instead of leaving the issue "In progress" with nobody told. Retries for up to a day, backing off to
+     * one attempt every 10 minutes.
+     */
+    static ActivityOptions patientGitHubOptions() {
+        return ActivityOptions.newBuilder()
+                .setStartToCloseTimeout(Duration.ofMinutes(1))
+                .setScheduleToCloseTimeout(Duration.ofHours(24))
+                .setRetryOptions(RetryOptions.newBuilder()
+                        .setMaximumAttempts(0)
+                        .setInitialInterval(Duration.ofSeconds(5))
+                        .setBackoffCoefficient(2)
+                        .setMaximumInterval(Duration.ofMinutes(10))
+                        .setDoNotRetry(SecretLeak.TYPE, GitHubActivitiesImpl.GITHUB_REJECTED)
+                        .build())
+                .build();
+    }
+
     static ActivityOptions shortOptions() {
         return ActivityOptions.newBuilder()
                 .setStartToCloseTimeout(Duration.ofMinutes(1))
@@ -89,6 +108,11 @@ public final class ActivityStubs {
 
     public static GitHubActivities gitHub() {
         return Workflow.newActivityStub(GitHubActivities.class, gitHubOptions());
+    }
+
+    /** See {@link #patientGitHubOptions}. */
+    public static GitHubActivities patientGitHub() {
+        return Workflow.newActivityStub(GitHubActivities.class, patientGitHubOptions());
     }
 
     public static GitActivities git() {

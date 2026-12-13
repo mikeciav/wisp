@@ -1,6 +1,7 @@
 package dev.mikeciav.wisp.workflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyDouble;
@@ -41,9 +42,11 @@ import dev.mikeciav.wisp.safety.MarkerType;
 import dev.mikeciav.wisp.safety.SecretLeak;
 import io.temporal.api.enums.v1.IndexedValueType;
 import io.temporal.client.WorkflowClient;
+import io.temporal.client.WorkflowFailedException;
 import io.temporal.client.WorkflowOptions;
 import io.temporal.client.WorkflowStub;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.failure.CanceledFailure;
 import io.temporal.testing.TestWorkflowEnvironment;
 import io.temporal.worker.Worker;
 import java.time.Duration;
@@ -51,6 +54,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -162,8 +167,13 @@ class IssueWorkflowTest {
 
         assertThat(run(0)).isEqualTo(IssueResult.UNCLAIMED);
 
-        verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.READY);
-        verify(gitHub).postWaitingOnOnce(ISSUE, ACCOUNT, List.of(blocker));
+        InOrder order = inOrder(gitHub);
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_PROGRESS);
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.READY);
+        order.verify(gitHub).postWaitingOnOnce(ISSUE, ACCOUNT, List.of(blocker));
+        verify(gitHub, never()).postComment(any(), any(), any(), any());
+        verify(gitHub, never()).setStatus(any(), any(), any(), eq(WorkStatus.NEEDS_HUMAN));
+        verify(gitHub, never()).readRepoConfig(any(), any());
         verify(agent, never()).runAgent(any());
         verify(git, never()).prepareWorkspace(any(), any());
     }
@@ -174,9 +184,10 @@ class IssueWorkflowTest {
 
         assertThat(run(1)).isEqualTo(IssueResult.HANDED_BACK);
 
-        verify(gitHub).postComment(ISSUE, ACCOUNT, new Marker(MarkerType.HANDBACK, Map.of("attempt", "2")),
+        InOrder order = inOrder(gitHub);
+        order.verify(gitHub).postComment(ISSUE, ACCOUNT, new Marker(MarkerType.HANDBACK, Map.of("attempt", "2")),
                 "I need the API spec.");
-        verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
         verify(git).commitAll(WS.path(), "WIP on #7: waiting on a human");
         verify(git, never()).push(any(), any());
         verify(gitHub, never()).publishPullRequest(any(), any(), any(), any(), any(), anyBoolean());
@@ -296,8 +307,118 @@ class IssueWorkflowTest {
 
         verify(gitHub).readRepoConfig(ISSUE, ACCOUNT);
         String text = postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of()));
-        assertThat(text).contains("couldn't be parsed").contains("'setup' must be a string");
+        assertThat(text).isEqualTo(
+                "This repo's .wisp.yml couldn't be parsed.\n\n```\nMalformed .wisp.yml: 'setup' must be a string\n```");
         verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+    }
+
+    @Test
+    void invalidRepoConfigWithoutMessageSaysNoDetails() {
+        when(gitHub.readRepoConfig(ISSUE, ACCOUNT)).thenThrow(ApplicationFailure.newNonRetryableFailure(
+                null, GitHubActivitiesImpl.INVALID_REPO_CONFIG));
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        String text = postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of()));
+        assertThat(text).isEqualTo("This repo's .wisp.yml couldn't be parsed.\n\n```\n(no details)\n```");
+    }
+
+    @Test
+    void inReviewFailureStillReturnsPrOpened() {
+        when(agent.runAgent(any())).thenReturn(done());
+        when(git.commitAll(anyString(), anyString())).thenReturn(true);
+        doThrow(ApplicationFailure.newNonRetryableFailure("Project not found", GitHubActivitiesImpl.GITHUB_REJECTED))
+                .when(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
+
+        assertThat(run(0)).isEqualTo(IssueResult.PR_OPENED);
+
+        verify(gitHub, never()).postComment(any(), any(), any(), any());
+        verify(gitHub, never()).setStatus(any(), any(), any(), eq(WorkStatus.NEEDS_HUMAN));
+        verify(notifier).notify(eq(ACCOUNT), eq("PR opened"), anyString(), anyString());
+        verify(git).removeWorkspace(WS);
+    }
+
+    @Test
+    void inReviewRetriesThroughAnOutage() {
+        when(agent.runAgent(any())).thenReturn(done());
+        when(git.commitAll(anyString(), anyString())).thenReturn(true);
+        ApplicationFailure outage = ApplicationFailure.newFailure("502 Bad Gateway", "GitHubException");
+        doThrow(outage, outage, outage, outage, outage, outage).doNothing()
+                .when(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
+
+        assertThat(run(0)).isEqualTo(IssueResult.PR_OPENED);
+
+        verify(gitHub, times(7)).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
+    }
+
+    @Test
+    void donePublishFailureAfterPushSaysWhereTheWorkIs() {
+        when(agent.runAgent(any())).thenReturn(done());
+        when(git.commitAll(anyString(), anyString())).thenReturn(true);
+        when(gitHub.publishPullRequest(eq(ISSUE), eq(ACCOUNT), eq(WS), anyString(), any(), anyBoolean()))
+                .thenThrow(ApplicationFailure.newNonRetryableFailure("Validation Failed",
+                        GitHubActivitiesImpl.GITHUB_REJECTED));
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        String text = postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of()));
+        assertThat(text).startsWith("What broke: opening the pull request").contains("Validation Failed")
+                .endsWith("The work is on branch wisp/issue-7.");
+    }
+
+    @Test
+    void handbackCommentWithSecretIsRepostedGenerically() {
+        when(agent.runAgent(any())).thenReturn(blocked("I need the API spec."));
+        Marker marker = new Marker(MarkerType.HANDBACK, Map.of("attempt", "1"));
+        doThrow(SecretLeak.of(List.of("API_KEY")))
+                .when(gitHub).postComment(ISSUE, ACCOUNT, marker, "I need the API spec.");
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        InOrder order = inOrder(gitHub);
+        order.verify(gitHub).postComment(ISSUE, ACCOUNT, marker, "I need the API spec.");
+        order.verify(gitHub).postComment(ISSUE, ACCOUNT, marker,
+                "Blocked: outgoing text contained API_KEY. That text was not posted.");
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+    }
+
+    @Test
+    void handbackCommentRetriesThroughAnOutage() {
+        when(agent.runAgent(any())).thenReturn(blocked("I need the API spec."));
+        Marker marker = new Marker(MarkerType.HANDBACK, Map.of("attempt", "1"));
+        ApplicationFailure outage = ApplicationFailure.newFailure("502 Bad Gateway", "GitHubException");
+        doThrow(outage, outage, outage, outage, outage, outage).doNothing()
+                .when(gitHub).postComment(ISSUE, ACCOUNT, marker, "I need the API spec.");
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        verify(gitHub, times(7)).postComment(ISSUE, ACCOUNT, marker, "I need the API spec.");
+        verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+    }
+
+    @Test
+    void cancellingMidRunHandsBackAndEndsCancelled() throws Exception {
+        CountDownLatch running = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(agent.runAgent(any())).thenAnswer(inv -> {
+            running.countDown();
+            release.await(30, TimeUnit.SECONDS);
+            return done();
+        });
+
+        WorkflowStub stub = start(0);
+        assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
+        stub.cancel();
+
+        assertThatThrownBy(() -> stub.getResult(IssueResult.class))
+                .isInstanceOf(WorkflowFailedException.class)
+                .hasCauseInstanceOf(CanceledFailure.class);
+        release.countDown();
+        verify(gitHub).postComment(ISSUE, ACCOUNT, new Marker(MarkerType.INFRA_FAILURE, Map.of()),
+                IssueWorkflowImpl.CANCELLED);
+        verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
+        verify(git).removeWorkspace(WS);
+        verify(git, never()).push(any(), any());
     }
 
     @Test
@@ -311,7 +432,8 @@ class IssueWorkflowTest {
 
         verify(gitHub, times(1)).publishPullRequest(any(), any(), any(), any(), any(), anyBoolean());
         String text = postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of()));
-        assertThat(text).isEqualTo("Blocked: outgoing text contained DATABASE_URL. That text was not posted.")
+        assertThat(text).isEqualTo("Blocked: outgoing text contained DATABASE_URL. That text was not posted.\n\n"
+                + "The work is on branch wisp/issue-7.")
                 .doesNotContain("What changed");
         verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
     }
@@ -362,6 +484,21 @@ class IssueWorkflowTest {
         verify(agent).runAgent(req.capture());
         assertThat(req.getValue().usagePauseAt()).isEqualTo(0.9);
         assertThat(req.getValue().prompt()).contains("Add retries");
+    }
+
+    @Test
+    void usageGateInThePastDoesNotSleep() {
+        Instant start = Instant.ofEpochMilli(env.currentTimeMillis());
+        when(usage.usageGate(eq(ACCOUNT), anyDouble())).thenReturn(start.minus(Duration.ofHours(1)));
+        AtomicLong ranAt = new AtomicLong();
+        when(agent.runAgent(any())).thenAnswer(inv -> {
+            ranAt.set(env.currentTimeMillis());
+            return blocked("stuck");
+        });
+
+        run(0);
+
+        assertThat(Instant.ofEpochMilli(ranAt.get())).isBefore(start.plus(Duration.ofMinutes(1)));
     }
 
     private String postedText(Marker marker) {
