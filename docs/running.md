@@ -1,0 +1,86 @@
+# Running Wisp with Docker Compose
+
+This is how to run Wisp on a machine you own, such as the NUC or a Mac with Docker Desktop. `compose.yaml` starts two services: `temporal`, a dev-mode Temporal server that keeps its database on disk, and `wisp`, which polls GitHub and runs Claude Code on the issues it finds. For the Fly.io test deployment, see [deploy-fly.md](deploy-fly.md) instead.
+
+Everything Wisp keeps lives under one folder, `WISP_ROOT`. It defaults to `/srv/wisp`, which is what the NUC uses. On a Mac, point it at a git-ignored folder inside the repo:
+
+```bash
+export WISP_ROOT=$PWD/.wisp-local    # Mac only - leave it unset on the NUC
+```
+
+## 1. Creating the token files
+
+Wisp reads every token from a file, never from an env var. Each account needs two:
+
+- **A GitHub token**, aka a classic personal access token, with the `repo` and `project` scopes. Please don't tick `workflow`, since Wisp should never be able to edit Actions files.
+- **A Claude token** from `claude setup-token`, run once by each person on their own machine and logged in as themselves. It's tied to that person's subscription, which is how usage is counted per person.
+
+Create the credentials folder and write each token into its own file. Run this once per file, and paste the token when it prompts:
+
+```bash
+mkdir -p "${WISP_ROOT:-/srv/wisp}/credentials"
+cd "${WISP_ROOT:-/srv/wisp}/credentials"
+read -rs -p "token: " T && printf '%s' "$T" > mike_github_pat; unset T    # then mike_claude_token, stacey_github_pat, stacey_claude_token
+chmod 600 *
+```
+
+Note that `read -s` keeps the token out of your terminal and your shell history, and `printf` is a shell builtin, so it never shows up in the process list either. Wisp runs as root inside the container, so `600` is enough for it to read the files. Don't put these files in the repo.
+
+## 2. Creating the folders
+
+Wisp needs four folders next to `credentials`, plus one for Temporal's database:
+
+```bash
+mkdir -p "${WISP_ROOT:-/srv/wisp}"/{repos,work,runs,agent-homes,temporal}
+```
+
+You don't need to chown anything. At startup Wisp sets the permissions on `repos`, `work` and `runs`, and creates `agent-homes/<account>` for each account in the config, owned by the image's `agent` user (uid 1001) with mode `0700`. That's the only place the agent can write. If you do chown a home by hand, Wisp changes it back on the next start.
+
+On the NUC, keep all of this on the NUC's own disk, not on a network share, since git worktrees and Temporal's SQLite file don't like network filesystems.
+
+## 3. Writing config/application.yml
+
+Spring loads `config/application.yml` from next to the jar, and `compose.yaml` mounts it read-only from the repo. Start from the example and set the repos and the Project you want Wisp to watch:
+
+```bash
+cp config/application-compose-example.yml config/application.yml
+```
+
+The example has one account, `mike`, pointed at `mikeciav/wisp-sandbox` and Project 2. For the real setup, start from `config/application-example.yml` instead, which also has the `stacey` account. The paths in it already match the mounts in `compose.yaml`, and the token files live under `/run/secrets`, which is `${WISP_ROOT}/credentials`. `config/application.yml` is git-ignored.
+
+## 4. Starting it
+
+Build and start both services:
+
+```bash
+docker compose up -d --build
+docker compose logs -f wisp
+```
+
+`wisp` waits for `temporal` to pass its healthcheck, so the first start takes a few seconds longer. In the logs you should see the `self-check` lines, one per part, each ending in `ok`:
+
+```
+runtime directories ready repos=/srv/wisp/repos work=/srv/wisp/work agentHomes=/srv/wisp/agent-homes
+temporal workers started queues=wisp,wisp-agent
+schedule wisp-poll created every=PT2M
+```
+
+A WARN line starting with `self-check <part> FAILED` names the part that broke, without the token. A missing or too short token file stops Wisp at startup with `IllegalStateException: Account 'mike': github-token-file ...`, and `restart: unless-stopped` then keeps retrying until you fix the file.
+
+Open the Temporal UI at `http://localhost:8233`. A `poll-...` workflow should appear every two minutes, and the `wisp-poll` schedule is listed under Schedules. Note that the UI has no authentication, so on the NUC keep port 8233 on your LAN only.
+
+## 5. After a pause or a hand-back
+
+When a run hits the usage limit, Wisp pushes the work-in-progress branch, posts a PAUSED comment and adds the `claude:paused` label. With `auto-resume: true` it picks the issue up again once the window resets. With `false`, or after a hand-back (the issue ends up as `claude:needs-human`, or "Needs human" on the board), a human has to re-trigger it.
+
+To re-trigger, read the comment first, since it says what got in the way. Then put the issue back the way it started: move it to "Ready for Claude" on the board, or re-add `claude:auto` for a label-driven repo, and take off `claude:needs-human` and `claude:paused`. The next poll, within two minutes, starts a new run.
+
+## 6. Checks that only the NUC can do
+
+The Mac run covers everything except the machine itself. Once the NUC is set up, check these three:
+
+1. **The folders are on the NUC's disk.** `df "$WISP_ROOT"` should show a local device, and `ls -ld agent-homes/mike` should show the `agent` uid with `drwx------`.
+2. **It survives a reboot.** Reboot the NUC, wait for Docker to come back, and run `docker compose ps`. Both services should be up without you running anything, because of `restart: unless-stopped`, and the `wisp-poll` schedule and any earlier workflows should still be in the Temporal UI, since the database is `${WISP_ROOT}/temporal/temporal.db`.
+3. **One sandbox issue runs end to end.** Label an issue in the sandbox repo, then watch it go to a pull request. If that works, the NUC is ready.
+
+Important note: don't run two Wisps against the same repo and Project at once, for example the Fly deployment and a Mac. Both would claim the same issue. Stop one with `fly scale count 0 -a wisp-ap` before you start the other.
