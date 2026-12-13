@@ -161,9 +161,7 @@ public class ClaudeCliRunner {
                 shareWithAgent(resultDir);
             }
             String token = accounts.claudeToken(req.account());
-            List<String> secrets = new ArrayList<>(accounts.namedSecretValues().values());
-            secrets.add(token);
-            Redactor redactor = new Redactor(secrets);
+            Redactor redactor = redactorFor(req.account());
             ProcessBuilder pb = sandbox.wrap(command(props.agent().claudeBinary()), workDir,
                     agentEnv(req.account(), token, resultFile));
             Process p;
@@ -199,13 +197,15 @@ public class ClaudeCliRunner {
     /**
      * Runs {@code command} in {@code workDir} through the sandbox with the agent environment (no WISP_RESULT),
      * {@code stdin} on its standard input and an optional {@code timeout}. Same process-group kill and sweep as
-     * {@link #run}: on timeout, or when {@code onTick} throws (e.g. cancellation), the group is killed.
+     * {@link #run}: on timeout, or when {@code onTick} throws (e.g. cancellation), the group is killed. With
+     * {@code mergeStderr} the two streams are one, and {@code outputTail} is the last 4,000 chars of it.
      */
     public ExecResult exec(String account, Path workDir, List<String> command, String stdin, Duration timeout,
-            Runnable onTick) {
+            boolean mergeStderr, Runnable onTick) {
         String token = accounts.claudeToken(account);
         Redactor redactor = redactorFor(account);
         ProcessBuilder pb = sandbox.wrap(command, workDir.toAbsolutePath().normalize(), agentEnv(account, token, null));
+        pb.redirectErrorStream(mergeStderr);
         Process p;
         try {
             p = pb.start();
@@ -222,7 +222,7 @@ public class ClaudeCliRunner {
                         stdout.append(line).append('\n');
                     }
                 }
-            }, onTick, timeout);
+            }, onTick, timeout, mergeStderr);
         } catch (IOException e) {
             throw new UncheckedIOException("Supervising the command failed", e);
         }
@@ -236,7 +236,8 @@ public class ClaudeCliRunner {
         State state = new State();
         Supervised s;
         try (Writer logFile = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8)) {
-            s = supervise(p, req.prompt(), state, redactor, safe -> write(logFile, safe), onTick, null,
+            s = supervise(p, req.prompt(), state, redactor, safe -> write(logFile, safe), onTick,
+                    props.agent().runTimeout(), false,
                     raw -> handle(StreamJsonParser.parse(raw, clock.instant()), p, req, onEvent, state));
         }
         return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), resultFile,
@@ -246,8 +247,8 @@ public class ClaudeCliRunner {
     private record Supervised(boolean timedOut, String tail) {}
 
     private Supervised supervise(Process p, String stdin, State state, Redactor redactor, Consumer<String> onSafeLine,
-            Runnable onTick, Duration timeout) throws IOException {
-        return supervise(p, stdin, state, redactor, onSafeLine, onTick, timeout, raw -> {});
+            Runnable onTick, Duration timeout, boolean merged) throws IOException {
+        return supervise(p, stdin, state, redactor, onSafeLine, onTick, timeout, merged, raw -> {});
     }
 
     /**
@@ -256,10 +257,11 @@ public class ClaudeCliRunner {
      * and are rethrown after it is gone.
      */
     private Supervised supervise(Process p, String stdin, State state, Redactor redactor, Consumer<String> onSafeLine,
-            Runnable onTick, Duration timeout, Consumer<String> onRawLine) throws IOException {
-        Tail stdoutTail = new Tail(TAIL_CHARS / 2);
+            Runnable onTick, Duration timeout, boolean merged, Consumer<String> onRawLine) throws IOException {
+        Tail stdoutTail = new Tail(merged ? TAIL_CHARS : TAIL_CHARS / 2);
         Tail stderrTail = new Tail(TAIL_CHARS / 2);
-        long deadline = timeout == null ? Long.MAX_VALUE : System.nanoTime() + timeout.toNanos();
+        // Elapsed-time comparison: no absolute deadline, so nothing to overflow and "no timeout" is just null.
+        long startNanos = System.nanoTime();
         boolean timedOut = false;
 
         THREADS.submit(() -> writePrompt(p, stdin));
@@ -273,7 +275,7 @@ public class ClaudeCliRunner {
 
         try {
             while (!p.waitFor(tick.toMillis(), TimeUnit.MILLISECONDS)) {
-                if (System.nanoTime() - deadline > 0) {
+                if (timeout != null && System.nanoTime() - startNanos > timeout.toNanos()) {
                     timedOut = true;
                     kill(p);
                 } else if (state.failure.get() == null) {
@@ -299,7 +301,8 @@ public class ClaudeCliRunner {
         if (failure != null) {
             throw failure;
         }
-        return new Supervised(timedOut, "stderr: " + stderrTail.text() + "\nstdout: " + stdoutTail.text());
+        String tail = merged ? stdoutTail.text() : "stderr: " + stderrTail.text() + "\nstdout: " + stdoutTail.text();
+        return new Supervised(timedOut, tail);
     }
 
     private void handle(StreamEvent ev, Process p, AgentRequest req, Consumer<StreamEvent> onEvent, State state) {

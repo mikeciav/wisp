@@ -42,12 +42,15 @@ class AgentActivitiesImplTest {
         env.close();
     }
 
+    private static final String SESSION = "123e4567-e89b-12d3-a456-426614174000";
+    private Duration runTimeout;
+
     private AgentActivities activities(String fake) throws IOException {
         return activities(fake, ClaudeCliRunner.DEFAULT_SIGINT_GRACE, Duration.ofSeconds(30));
     }
 
     private AgentActivities activities(String fake, Duration sigintGrace, Duration heartbeatTimeout) throws IOException {
-        support = new AgentTestSupport(tmp, fake);
+        support = new AgentTestSupport(tmp, fake, runTimeout);
         env.registerActivitiesImplementations(new AgentActivitiesImpl(support.runner(sigintGrace), support.accounts, support.props));
         env.setActivityHeartbeatListener(Long.class, details -> heartbeats.incrementAndGet());
         return env.newActivityStub(AgentActivities.class, ActivityOptions.newBuilder()
@@ -330,7 +333,7 @@ class AgentActivitiesImplTest {
                 edit("Write", "/elsewhere/b.txt"), edit("Edit", support.worktree.resolve("src/A.java").toString()),
                 edit("Read", "/ignored.txt"), say("one"), say("two"), say("three"), say("four"), say("five"), say("six"));
 
-        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", log.toString());
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), SESSION, log.toString());
 
         assertThat(out).contains("`src/A.java`", "`/elsewhere/b.txt`", "six", "two").doesNotContain("ignored", "one");
         assertThat(out.indexOf("src/A.java")).isEqualTo(out.lastIndexOf("src/A.java"));
@@ -340,11 +343,11 @@ class AgentActivitiesImplTest {
     void summarizeUsesResumeResult() throws IOException {
         AgentActivities agent = activities("resume-ok.sh");
 
-        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", null);
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), SESSION, null);
 
         assertThat(out).isEqualTo("Added the retry flag; tests remain.");
         assertThat(Files.readAllLines(support.worktree.resolve("args.txt")))
-                .containsExactly("--resume", "sess-1", "-p", "--max-turns", "1", "--output-format", "json");
+                .containsExactly("--resume", SESSION, "-p", "--max-turns", "1", "--output-format", "json");
         assertThat(Files.readString(support.worktree.resolve("stdin.txt"))).contains("Summarize this session");
     }
 
@@ -364,8 +367,101 @@ class AgentActivitiesImplTest {
         Path log = streamLog(say("saw " + AgentTestSupport.CLAUDE_TOKEN + " in env"),
                 edit("Write", "/x/" + AgentTestSupport.GITHUB_TOKEN));
 
-        String out = agent.summarizeProgress("mike", support.worktree.toString(), "sess-1", log.toString());
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), SESSION, log.toString());
 
         assertThat(out).contains("saw ***").doesNotContain(AgentTestSupport.CLAUDE_TOKEN, AgentTestSupport.GITHUB_TOKEN);
+    }
+
+    @Test
+    void setupTimeoutKillsTheProcessAndFailsNonRetryably() throws Exception {
+        runTimeout = Duration.ofSeconds(1);
+        AgentActivities agent = activities("done.sh");
+        long start = System.nanoTime();
+
+        assertThatThrownBy(() -> agent.runSetup("mike", support.worktree.toString(),
+                "sleep 30 & echo $! > child.pid; echo started; wait")).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("SetupFailed");
+            assertThat(f.isNonRetryable()).isTrue();
+            assertThat(f.getOriginalMessage()).contains("timed out", "started");
+        });
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+        assertThat(AgentTestSupport.deadWithin5s(support.worktree.resolve("child.pid"))).isTrue();
+    }
+
+    @Test
+    void agentTimeoutKillsTheCliAndThrowsRetryableAgentRunFailed() throws Exception {
+        runTimeout = Duration.ofSeconds(1);
+        String fake = AgentTestSupport.script(tmp, "hang.sh", "sleep 30 &\necho $! > \"$PWD/child.pid\"\nwait\n");
+        AgentActivities agent = activities(fake);
+        long start = System.nanoTime();
+
+        assertThatThrownBy(() -> agent.runAgent(request())).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("AgentRunFailed");
+            assertThat(f.isNonRetryable()).isFalse();
+        });
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+        assertThat(AgentTestSupport.deadWithin5s(support.worktree.resolve("child.pid"))).isTrue();
+    }
+
+    @Test
+    void setupTailIsTheLastFourThousandCharsOfBothStreams() throws IOException {
+        AgentActivities agent = activities("done.sh");
+
+        assertThatThrownBy(() -> agent.runSetup("mike", support.worktree.toString(),
+                "yes a | head -c 6000 >&2; echo; echo END-OUT; echo END-ERR >&2; exit 1")).satisfies(t -> {
+            String msg = applicationFailure(t).getOriginalMessage();
+            assertThat(msg).contains("END-OUT", "END-ERR");
+            assertThat(msg.length()).isLessThan(4_200);
+        });
+    }
+
+    @Test
+    void setupStartFailureIsRetryable() throws IOException {
+        AgentActivities agent = activities("done.sh");
+
+        assertThatThrownBy(() -> agent.runSetup("mike", tmp.resolve("no-such-dir").toString(), "true")).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("SetupIOFailed");
+            assertThat(f.isNonRetryable()).isFalse();
+        });
+    }
+
+    @Test
+    void summarizeIgnoresResumeErrorResult() throws IOException {
+        String fake = AgentTestSupport.script(tmp, "resume-error.sh",
+                "echo '{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"result\":\"CLI error text\"}'\n");
+        AgentActivities agent = activities(fake);
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), SESSION, streamLog(say("hello")).toString());
+
+        assertThat(out).contains("hello").doesNotContain("CLI error text");
+    }
+
+    @Test
+    void summarizeSkipsResumeForNonUuidSession() throws IOException {
+        AgentActivities agent = activities("resume-ok.sh");
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), "--evil", streamLog(say("hello")).toString());
+
+        assertThat(out).contains("hello");
+        assertThat(support.worktree.resolve("args.txt")).doesNotExist();
+    }
+
+    @Test
+    void summarizeFallbackIsCapped() throws IOException {
+        AgentActivities agent = activities("resume-fails.sh");
+        String[] lines = new String[200];
+        for (int i = 0; i < lines.length; i++) {
+            lines[i] = edit("Write", "/f/" + "x".repeat(60) + i);
+        }
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), SESSION, streamLog(lines).toString());
+
+        assertThat(out).contains("...and 150 more");
+        assertThat(out.length()).isLessThanOrEqualTo(AgentActivitiesImpl.MAX_SUMMARY_CHARS);
     }
 }

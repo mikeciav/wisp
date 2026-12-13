@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.stereotype.Component;
@@ -47,6 +48,13 @@ public class AgentActivitiesImpl implements AgentActivities {
     private final AccountRegistry accounts;
 
     public static final String SETUP_FAILED = "SetupFailed";
+    public static final String SETUP_IO_FAILED = "SetupIOFailed";
+
+    /** A comment on GitHub holds 65,536 characters; a summary stays well under that. */
+    static final int MAX_SUMMARY_CHARS = 8_000;
+    private static final int MAX_FILES = 50;
+    private static final Pattern UUID = Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
     static final Duration SUMMARY_TIMEOUT = Duration.ofMinutes(5);
     private static final int SUMMARY_TEXT_BLOCKS = 5;
@@ -70,9 +78,11 @@ public class AgentActivitiesImpl implements AgentActivities {
         ClaudeCliRunner.ExecResult r;
         try {
             r = runner.exec(account, Path.of(workspacePath), List.of("sh", "-c", command), "",
-                    props.agent().runTimeout(), () -> ctx.heartbeat(ticks.incrementAndGet()));
+                    props.agent().runTimeout(), true, () -> ctx.heartbeat(ticks.incrementAndGet()));
         } catch (UncheckedIOException e) {
-            throw setupFailed("Setup could not run: " + runner.redactorFor(account).apply(e.getMessage()));
+            // Not the command's fault (could not start, pipe failed): worth a retry.
+            throw ApplicationFailure.newFailure(
+                    "Setup could not run: " + runner.redactorFor(account).apply(e.getMessage()), SETUP_IO_FAILED);
         }
         if (r.timedOut()) {
             throw setupFailed("Setup timed out after " + props.agent().runTimeout() + "\n" + r.outputTail());
@@ -86,19 +96,24 @@ public class AgentActivitiesImpl implements AgentActivities {
     public String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath) {
         ClaudeCliRunner.Redactor redactor = runner.redactorFor(account);
         String text = null;
-        if (sessionId != null && !sessionId.isBlank()) {
+        if (sessionId != null && UUID.matcher(sessionId).matches()) {
             try {
                 ActivityExecutionContext ctx = Activity.getExecutionContext();
                 AtomicLong ticks = new AtomicLong();
                 ClaudeCliRunner.ExecResult r = runner.exec(account, Path.of(workspacePath),
                         List.of(props.agent().claudeBinary(), "--resume", sessionId, "-p", "--max-turns", "1",
                                 "--output-format", "json"),
-                        summarizePrompt(), SUMMARY_TIMEOUT, () -> ctx.heartbeat(ticks.incrementAndGet()));
+                        summarizePrompt(), SUMMARY_TIMEOUT, false, () -> ctx.heartbeat(ticks.incrementAndGet()));
                 if (r.exit() == 0 && !r.timedOut()) {
                     text = resultText(r.stdout());
                 }
             } catch (ActivityCompletionException e) {
                 throw e;
+            } catch (IllegalStateException e) {
+                if (e.getCause() instanceof InterruptedException) {
+                    // The interrupt flag is already restored; don't turn it into a fallback.
+                    throw e;
+                }
             } catch (RuntimeException | IOException e) {
                 // Falls through to the stream-log fallback.
             }
@@ -106,7 +121,11 @@ public class AgentActivitiesImpl implements AgentActivities {
         if (text == null) {
             text = fallbackSummary(workspacePath, streamLogPath);
         }
-        return redactor.apply(text);
+        return cap(redactor.apply(text));
+    }
+
+    private static String cap(String text) {
+        return text.length() <= MAX_SUMMARY_CHARS ? text : text.substring(0, MAX_SUMMARY_CHARS - 3) + "...";
     }
 
     private static String summarizePrompt() throws IOException {
@@ -122,6 +141,10 @@ public class AgentActivitiesImpl implements AgentActivities {
     private static String resultText(String stdout) {
         try {
             JsonNode node = JSON.readTree(stdout);
+            if (node == null || node.path("is_error").asBoolean(false)
+                    || !"success".equals(node.path("subtype").asText("success"))) {
+                return null;
+            }
             String result = node == null ? null : text(node, "result");
             return result == null || result.isBlank() ? null : result.strip();
         } catch (IOException e) {
@@ -150,7 +173,11 @@ public class AgentActivitiesImpl implements AgentActivities {
         }
         String out = "Claude could not be resumed to write a summary. From the session log:\n";
         if (!files.isEmpty()) {
-            out += "\n**Files touched:**\n" + String.join("\n", files.stream().map(f -> "- `" + f + "`").toList()) + "\n";
+            String list = String.join("\n", files.stream().limit(MAX_FILES).map(f -> "- `" + f + "`").toList());
+            if (files.size() > MAX_FILES) {
+                list += "\n- ...and " + (files.size() - MAX_FILES) + " more";
+            }
+            out += "\n**Files touched:**\n" + list + "\n";
         }
         if (!texts.isEmpty()) {
             out += "\n**Last messages:**\n" + String.join("\n\n", texts.stream().map(t -> "> " + t.replace("\n", "\n> ")).toList());
