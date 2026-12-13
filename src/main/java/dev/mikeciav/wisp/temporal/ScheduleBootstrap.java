@@ -17,30 +17,33 @@ import io.temporal.client.schedules.ScheduleOptions;
 import io.temporal.client.schedules.SchedulePolicy;
 import io.temporal.client.schedules.ScheduleSpec;
 import io.temporal.client.schedules.ScheduleUpdate;
+import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.ApplicationArguments;
-import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 /**
  * Creates the {@code wisp-poll} schedule, or updates it to the current poll interval if it already exists.
- * A Temporal server that is briefly unreachable at startup is retried with backoff; if it stays unreachable
- * the failure is logged and the app keeps running, and the next restart tries again.
+ * Runs on a background thread once the app is ready, so it never delays startup. Failures are retried with
+ * backoff (5s doubling to 5m) until the schedule is in place or the app shuts down.
  */
 @Component
 @ConditionalOnProperty(name = "wisp.workers.enabled", havingValue = "true", matchIfMissing = true)
-public class ScheduleBootstrap implements ApplicationRunner {
+public class ScheduleBootstrap {
 
     public static final String SCHEDULE_ID = "wisp-poll";
     public static final String WORKFLOW_ID_PREFIX = "poll";
 
-    static final int DEFAULT_ATTEMPTS = 5;
-    static final Duration DEFAULT_FIRST_BACKOFF = Duration.ofSeconds(2);
+    static final Duration FIRST_BACKOFF = Duration.ofSeconds(5);
+    static final Duration MAX_BACKOFF = Duration.ofMinutes(5);
 
     private static final Logger log = LoggerFactory.getLogger(ScheduleBootstrap.class);
 
@@ -51,51 +54,73 @@ public class ScheduleBootstrap implements ApplicationRunner {
 
     private final ScheduleClient schedules;
     private final Duration pollInterval;
-    private final int attempts;
-    private final Duration firstBackoff;
     private final Sleeper sleeper;
+    private volatile Thread thread;
 
     @Autowired
     public ScheduleBootstrap(ScheduleClient schedules, WispProperties props) {
-        this(schedules, props.pollInterval(), DEFAULT_ATTEMPTS, DEFAULT_FIRST_BACKOFF,
-                d -> Thread.sleep(d.toMillis()));
+        this(schedules, props.pollInterval(), d -> Thread.sleep(d.toMillis()));
     }
 
-    ScheduleBootstrap(ScheduleClient schedules, Duration pollInterval, int attempts, Duration firstBackoff,
-            Sleeper sleeper) {
+    ScheduleBootstrap(ScheduleClient schedules, Duration pollInterval, Sleeper sleeper) {
         this.schedules = schedules;
         this.pollInterval = pollInterval;
-        this.attempts = attempts;
-        this.firstBackoff = firstBackoff;
         this.sleeper = sleeper;
     }
 
-    @Override
-    public void run(ApplicationArguments args) {
-        Duration backoff = firstBackoff;
-        for (int attempt = 1; attempt <= attempts; attempt++) {
+    /** Runs after the other ready listeners, so the workers are already started. */
+    @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.LOWEST_PRECEDENCE)
+    public void start() {
+        Thread t = new Thread(this::runUntilDone, "wisp-schedule-bootstrap");
+        t.setDaemon(true);
+        thread = t;
+        t.start();
+    }
+
+    @PreDestroy
+    public void stop() {
+        Thread t = thread;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
+    /** Thread for tests. */
+    Thread thread() {
+        return thread;
+    }
+
+    /**
+     * Tries create-or-update until it succeeds or the thread is interrupted. The first failure is logged at
+     * ERROR, later ones at WARN.
+     */
+    void runUntilDone() {
+        Duration backoff = FIRST_BACKOFF;
+        for (int attempt = 1; !Thread.currentThread().isInterrupted(); attempt++) {
             try {
                 ensureSchedule();
                 return;
             } catch (RuntimeException e) {
-                if (attempt == attempts) {
-                    log.error("schedule {} could not be created or updated after {} attempts; polling will not run"
-                            + " until the next restart", SCHEDULE_ID, attempts, e);
-                    return;
+                if (attempt == 1) {
+                    log.error("schedule {} could not be created or updated, retrying in {}", SCHEDULE_ID, backoff, e);
+                } else {
+                    log.warn("schedule {} attempt {} failed, retrying in {}: {}", SCHEDULE_ID, attempt, backoff,
+                            e.toString());
                 }
-                log.warn("schedule {} attempt {}/{} failed, retrying in {}: {}", SCHEDULE_ID, attempt, attempts,
-                        backoff, e.toString());
                 try {
                     sleeper.sleep(backoff);
                 } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    log.error("schedule {} bootstrap interrupted", SCHEDULE_ID);
                     return;
                 }
                 backoff = backoff.multipliedBy(2);
+                if (backoff.compareTo(MAX_BACKOFF) > 0) {
+                    backoff = MAX_BACKOFF;
+                }
             }
         }
     }
+
 
     /** One create-or-update pass. Throws on any failure other than "the schedule does not exist yet". */
     void ensureSchedule() {

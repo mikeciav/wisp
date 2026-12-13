@@ -22,6 +22,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 
 /**
  * Wisp's own Temporal workers. The starter only supplies the {@link WorkflowClient} (it has no worker
@@ -34,7 +36,7 @@ public class TemporalWorkers {
 
     private static final Logger log = LoggerFactory.getLogger(TemporalWorkers.class);
 
-    /** How long shutdown waits for running activities before interrupting them. */
+    /** How long shutdown waits for running activities before interrupting them. Fits inside fly.toml kill_timeout. */
     static final long SHUTDOWN_GRACE_SECONDS = 10;
 
     private final WorkerFactory factory;
@@ -60,7 +62,9 @@ public class TemporalWorkers {
                 .build();
     }
 
+    // Ahead of the schedule bootstrap, which runs last among the ready listeners.
     @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.LOWEST_PRECEDENCE - 1)
     public void start() {
         factory.start();
         log.info("temporal workers started queues={},{}", ActivityStubs.WORKFLOW_QUEUE, ActivityStubs.AGENT_QUEUE);

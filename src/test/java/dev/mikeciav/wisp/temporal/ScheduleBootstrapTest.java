@@ -22,6 +22,7 @@ import io.temporal.client.schedules.ScheduleException;
 import io.temporal.client.schedules.ScheduleHandle;
 import io.temporal.client.schedules.ScheduleIntervalSpec;
 import io.temporal.client.schedules.ScheduleOptions;
+import io.temporal.client.schedules.ScheduleSpec;
 import io.temporal.client.schedules.ScheduleState;
 import io.temporal.client.schedules.ScheduleUpdate;
 import io.temporal.client.schedules.ScheduleUpdateInput;
@@ -29,6 +30,8 @@ import io.temporal.workflow.Functions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -40,7 +43,7 @@ class ScheduleBootstrapTest {
 
     private ScheduleBootstrap bootstrap() {
         when(client.getHandle(ScheduleBootstrap.SCHEDULE_ID)).thenReturn(handle);
-        return new ScheduleBootstrap(client, Duration.ofMinutes(2), 3, Duration.ofSeconds(1), sleeps::add);
+        return new ScheduleBootstrap(client, Duration.ofMinutes(2), sleeps::add);
     }
 
     @Test
@@ -49,40 +52,70 @@ class ScheduleBootstrapTest {
         ScheduleBootstrap bootstrap = bootstrap();
         ScheduleDescription existing = mock(ScheduleDescription.class);
         ScheduleState paused = ScheduleState.newBuilder().setPaused(true).setNote("held").build();
-        when(existing.getSchedule()).thenReturn(Schedule.newBuilder(bootstrap.schedule()).setState(paused).build());
+        Schedule old = Schedule.newBuilder(bootstrap.schedule())
+                .setSpec(ScheduleSpec.newBuilder()
+                        .setIntervals(List.of(new ScheduleIntervalSpec(Duration.ofMinutes(5))))
+                        .build())
+                .setState(paused)
+                .build();
+        when(existing.getSchedule()).thenReturn(old);
         when(handle.describe())
                 .thenThrow(new ScheduleException(new StatusRuntimeException(Status.NOT_FOUND)))
                 .thenReturn(existing);
 
-        bootstrap.run(null);
+        bootstrap.runUntilDone();
 
         ArgumentCaptor<Schedule> created = ArgumentCaptor.forClass(Schedule.class);
         verify(client).createSchedule(eq(ScheduleBootstrap.SCHEDULE_ID), created.capture(), any(ScheduleOptions.class));
         assertPollSchedule(created.getValue());
         verify(handle, never()).update(any());
 
-        bootstrap.run(null);
+        bootstrap.runUntilDone();
 
         ArgumentCaptor<Functions.Func1<ScheduleUpdateInput, ScheduleUpdate>> updater =
                 ArgumentCaptor.forClass(Functions.Func1.class);
         verify(handle).update(updater.capture());
         verify(client, times(1)).createSchedule(anyString(), any(), any());
         Schedule updated = updater.getValue().apply(new ScheduleUpdateInput(existing)).getSchedule();
-        assertPollSchedule(updated);
+        assertPollSchedule(updated); // interval replaced: 5m -> 2m
         assertThat(updated.getState().isPaused()).as("an existing schedule keeps its paused state").isTrue();
         assertThat(sleeps).isEmpty();
     }
 
     @Test
-    void unreachableTemporalIsRetriedThenLoggedNotThrown() {
+    void unreachableTemporalIsRetriedWithCappedBackoffUntilItWorks() {
         ScheduleBootstrap bootstrap = bootstrap();
+        ScheduleException unavailable = new ScheduleException(new StatusRuntimeException(Status.UNAVAILABLE));
+        when(handle.describe()).thenThrow(unavailable, unavailable, unavailable, unavailable, unavailable,
+                unavailable, unavailable, unavailable,
+                new ScheduleException(new StatusRuntimeException(Status.NOT_FOUND)));
+
+        bootstrap.runUntilDone();
+
+        verify(handle, times(9)).describe();
+        verify(client).createSchedule(eq(ScheduleBootstrap.SCHEDULE_ID), any(), any());
+        assertThat(sleeps).containsExactly(Duration.ofSeconds(5), Duration.ofSeconds(10), Duration.ofSeconds(20),
+                Duration.ofSeconds(40), Duration.ofSeconds(80), Duration.ofSeconds(160), Duration.ofMinutes(5),
+                Duration.ofMinutes(5));
+    }
+
+    @Test
+    void backgroundRetriesStopOnShutdown() throws Exception {
+        when(client.getHandle(ScheduleBootstrap.SCHEDULE_ID)).thenReturn(handle);
         when(handle.describe()).thenThrow(new ScheduleException(new StatusRuntimeException(Status.UNAVAILABLE)));
+        CountDownLatch sleeping = new CountDownLatch(1);
+        ScheduleBootstrap bootstrap = new ScheduleBootstrap(client, Duration.ofMinutes(2), d -> {
+            sleeping.countDown();
+            Thread.sleep(d.toMillis());
+        });
 
-        bootstrap.run(null);
+        bootstrap.start(); // returns at once; the attempts run on their own thread
+        assertThat(sleeping.await(5, TimeUnit.SECONDS)).isTrue();
+        bootstrap.stop();
+        bootstrap.thread().join(5_000);
 
-        verify(handle, times(3)).describe();
+        assertThat(bootstrap.thread().isAlive()).isFalse();
         verify(client, never()).createSchedule(anyString(), any(), any());
-        assertThat(sleeps).containsExactly(Duration.ofSeconds(1), Duration.ofSeconds(2));
     }
 
     private static void assertPollSchedule(Schedule s) {

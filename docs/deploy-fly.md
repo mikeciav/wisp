@@ -9,7 +9,9 @@ The setup is two Fly apps in the `iad` region:
 - **`wisp-ap`**, aka Wisp itself. It has no public port, since nothing talks to it.
 - **`wisp-ap-temporal`**, a dev-mode Temporal server with a small volume for its database. Wisp reaches it over Fly's private network at `wisp-ap-temporal.internal:7233`.
 
-Temporal runs on a 512 MB shared VM. Wisp gets 1 GB, because each agent run starts a `claude` process next to the JVM. The JVM is capped at 40% of the machine's memory (`-XX:MaxRAMPercentage=40` in `deploy/entrypoint.sh`), which leaves the rest for `claude` and git. Revisit both numbers once there's real usage to go on.
+Temporal runs on a 512 MB shared VM. Wisp gets 1 GB, because each agent run starts a `claude` process next to the JVM. The JVM is capped at 40% of the machine's memory (`-XX:MaxRAMPercentage=40` in `deploy/entrypoint.sh`), which leaves the rest for `claude` and git. That only leaves room for one agent run at a time, so the `fly` profile sets `wisp.agent.max-concurrent: 1`. Revisit these numbers once there's real usage to go on.
+
+`fly.toml` also sets `kill_timeout = "30s"`. On a deploy or restart Fly sends the stop signal and waits that long before killing the machine, which gives Wisp time to shut its workers down cleanly (they get up to 10 seconds) instead of being killed after Fly's default 5 seconds.
 
 ## 1. Creating and deploying the Temporal app
 
@@ -134,11 +136,11 @@ Right after those, you should see the workers come up:
 
 ```
 runtime directories ready repos=/srv/wisp/repos work=/srv/wisp/work agentHomes=/srv/wisp/agent-homes
-schedule wisp-poll created every=PT2M
 temporal workers started queues=wisp,wisp-agent
+schedule wisp-poll created every=PT2M
 ```
 
-On later deploys the schedule line says `updated` instead of `created`. In the Temporal UI, a `poll-...` workflow should appear every two minutes. If Temporal can't be reached at startup, Wisp retries the schedule a few times and then logs an ERROR line starting with `schedule wisp-poll could not be created or updated` and keeps running. Polling stays off until the next restart.
+On later deploys the schedule line says `updated` instead of `created`. In the Temporal UI, a `poll-...` workflow should appear every two minutes. If Temporal can't be reached, Wisp logs an ERROR line starting with `schedule wisp-poll could not be created or updated` and keeps retrying in the background, waiting 5 seconds at first and doubling up to 5 minutes. Later failures are WARN lines. Polling starts as soon as one attempt succeeds, with no restart needed.
 
 A self-check failure shows up as a WARN line starting with `self-check <part> FAILED`, with the error class and message but never the token. A failed check doesn't stop Wisp, so fix the cause and redeploy.
 
