@@ -1,6 +1,6 @@
 # Wisp Milestone 1 (Happy Path) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Not test-first:** Mike doesn't want TDD. In each task, write the code, then the listed tests, then run them. Don't invoke the test-driven-development skill. The tests are still required.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Not test-first:** TDD is not used. In each task, write the code, then the listed tests, then run them. Don't invoke the test-driven-development skill. The tests are still required.
 
 **Goal:** A running Wisp service that picks up ready issues from either trigger, runs Claude Code on them in a sandboxed workspace, and either opens a PR, hands the issue back, or pauses at 90% subscription usage and resumes on its own.
 
@@ -13,8 +13,8 @@
 ## Global Constraints
 
 - Package root: `dev.mikeciav.wisp`. Source root: `src/main/java/dev/mikeciav/wisp/`. Tests: `src/test/java/dev/mikeciav/wisp/`.
-- Java 25. On Mike's Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
-- **Dependencies (Mike's rule): only what this milestone needs, reuse before adding, and no version mismatches.**
+- Java 25. On the development Mac, JDK 25 is Homebrew's `openjdk@25`, at `JAVA_HOME=/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home` (the default `java` is 17). Set `maven.compiler.release=25`, and add a `maven-enforcer-plugin` `requireJavaVersion [25,)` rule so a build on the wrong JDK fails loudly.
+- **Dependencies: only what this milestone needs, reuse before adding, and no version mismatches.**
   - The parent is `spring-boot-starter-parent` **3.5.16**, so Boot's BOM manages every shared version. That means one Jackson (2.x as managed by Boot 3.5.16, currently 2.21.4), one JUnit, one Mockito.
   - Spring Boot 4.x is out: the Temporal starter supports only Boot 2.7/3.x, and Boot 4 moves to Jackson 3, while the Temporal SDK uses Jackson 2.
   - The only declared dependencies in M1 are `spring-boot-starter`, `io.temporal:temporal-spring-boot-starter:1.42.0`, `spring-boot-starter-test` (test) and `io.temporal:temporal-testing` (test, version from `temporal-bom` 1.42.0 imported in `dependencyManagement`).
@@ -25,7 +25,8 @@
 - The agent never commits, pushes, or calls GitHub. Only Java activities do.
 - No GitHub token ever appears in a process's argv or in the agent's environment. Pass git auth through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` env vars of the git process only.
 - Wisp refuses to start if `ANTHROPIC_API_KEY` is set in its own environment.
-- **GitHub API: REST only** (Mike's decision, 2026-12-12). No GraphQL anywhere, including Projects v2, which uses the `/users/{user}/projectsV2/...` REST endpoints.
+- **GitHub API: REST only**, including Projects v2, which uses the `/users/{user}/projectsV2/...` REST endpoints. **One exception:** marking a draft PR ready for review has no REST endpoint, so `GitHubGateway.markReadyForReview` sends the single GraphQL mutation `markPullRequestReadyForReview`. Nothing else uses GraphQL.
+- **Hand-back with changes:** when the agent reports `blocked` and made changes, Wisp pushes them and opens a draft PR titled `[In Progress] <issue title>` with `Closes #<n>` in the body, plus the usual hand-back comment. A later run that finishes reuses that PR: new title, new body, marked ready for review.
 - Labels: `claude:auto`, `claude:working`, `claude:needs-human`, `claude:paused`.
 - Project statuses come from config, with defaults `Ready for Claude`, `In progress`, `In review`, `Needs human`, `Done`.
 - Workflow ID: `issue:<owner>/<repo>#<n>`. Branch: `wisp/issue-<n>`. Schedule ID: `wisp-poll`.
@@ -38,11 +39,11 @@
 
 ## Review Focus
 
-1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 15.
-2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 15.
-3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 13.
+1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 12 (`findCandidatesMergesBothTriggersIntoOneCandidate`).
+2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 16.
+3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 14.
 4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
-5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 11 and 13.
+5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 12 and 14.
 
 ---
 
@@ -96,7 +97,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `spring-boot-maven-plugin` and `maven-enforcer-plugin` (`requireJavaVersion [25,)`)
 
   Ignore `target/` and `*.env`. Then run `./mvnw dependency:tree`. Expected: one version each of `jackson-databind`, `guava` and `micrometer-core`.
-- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 16, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 17, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
 - [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
 - [ ] **Step 4:** Run `./mvnw test`. Expected: PASS (the enforcer passes on Java 25).
 - [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Maven + Spring Boot + Temporal skeleton"`.
@@ -124,7 +125,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
     - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
-  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 16's `ScheduleBootstrap`) runs.
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 17's `ScheduleBootstrap`) runs.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
@@ -213,7 +214,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 12 reuse it.)
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 13 reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -276,7 +277,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ### Task 6a: Deploy smoke test on Fly.io
 
-Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 17 forward, and Task 17 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 18 forward, and Task 18 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
 
 **Files:**
 - Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
@@ -308,7 +309,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
   - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
 - **`application-fly.yml`:**
-  - `spring.main.keep-alive: true` keeps the JVM up until Task 16's workers do.
+  - `spring.main.keep-alive: true` keeps the JVM up until Task 17's workers do.
   - `wisp.self-check.enabled: true`.
   - One account, `mike`, with token files at the paths above, `ntfy-topic: wisp-mike`, `repos: [mikeciav/wisp]` and `project: {owner: mikeciav, number: 1}`. That project is read-only for the smoke test.
   - Paths stay at the defaults (`/srv/wisp/...`).
@@ -319,9 +320,9 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
   - Job `test`: `actions/setup-java` (Temurin 25, Maven cache), then `./mvnw -B test`.
   - Job `deploy` (needs `test`): `superfly/flyctl-actions/setup-flyctl`, then `flyctl deploy --remote-only`, with `FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}`.
   - It deploys only `wisp-ap`. `wisp-ap-temporal` is deployed by hand.
-- **`docs/deploy-fly.md`:** a runbook written in Mike's voice (use the write-like-mike skill). It covers:
+- **`docs/deploy-fly.md`:** a runbook written with the write-like-mike skill. It covers:
   - creating `wisp-ap-temporal` and its volume, and deploying it;
-  - Mike setting `MIKE_GITHUB_PAT` (a classic PAT with `repo` and `project`) and `MIKE_CLAUDE_TOKEN` (from `claude setup-token`) himself with `fly secrets set`;
+  - setting `MIKE_GITHUB_PAT` (a classic PAT with `repo` and `project`) and `MIKE_CLAUDE_TOKEN` (from `claude setup-token`) by hand with `fly secrets set`;
   - creating a deploy token (`fly tokens create deploy -a wisp-ap`) and storing it as the repo secret `FLY_API_TOKEN`;
   - turning off Fly's own GitHub auto-deploy;
   - reading `fly logs -a wisp-ap` for the `self-check` lines.
@@ -418,7 +419,7 @@ Added 2026-12-12. Mike wants to prove Wisp deploys and can reach GitHub and Temp
 - Create: `agent/Sandbox.java`, `agent/SetprivSandbox.java`, `agent/NoSandbox.java`, `agent/ClaudeCliRunner.java`, `agent/AgentActivities.java`, `agent/AgentActivitiesImpl.java`
 - Test: `agent/ClaudeCliRunnerTest.java`, `agent/AgentActivitiesImplTest.java`; fake CLIs `src/test/resources/fake-claude/{done,blocked,over-limit,no-result,crash}.sh`
 
-Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runner and `runAgent`. `runSetup` and `summarizeProgress` are Task 10.
+Task 9 is split in two: this task is the sandbox, the runner and `runAgent`. `runSetup` and `summarizeProgress` are Task 10.
 
 **Interfaces:**
 - Consumes: `StreamJsonParser`, `UsageTracker`, `AccountRegistry.claudeToken`, `AgentRequest`, `AgentOutcome`
@@ -480,7 +481,36 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ---
 
-### Task 11: Prompt building and GitHub activities
+### Task 11: GitHub gateway - pull requests
+
+This task supports the draft-PR hand-back. The GitHub activities are Task 12.
+
+**Files:**
+- Modify: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
+- Test: `github/HttpGitHubGatewayPullRequestTest.java` (uses `support/StubHttpServer`)
+
+**Interfaces:**
+- Consumes: Task 5's HTTP plumbing (headers, timeouts, redirects, `GitHubException`, token redaction)
+- Produces:
+  - `record PullRequest(int number, String nodeId, boolean draft, String title)` in `GitHubGateway`
+  - `int openPullRequest(String token, String repoFullName, String head, String base, String title, String body, boolean draft)`: replaces the existing six-argument method. `POST /repos/{r}/pulls` with `draft`.
+  - `Optional<PullRequest> openPullRequestForBranch(String token, String repoFullName, String branch)`: `GET /repos/{r}/pulls?state=open&head={owner}:{branch}`. Empty when there's none.
+  - `void updatePullRequest(String token, String repoFullName, int number, String title, String body)`: `PATCH /repos/{r}/pulls/{n}`.
+  - `void markReadyForReview(String token, String pullRequestNodeId)`: **the only GraphQL call in Wisp.** `POST https://api.github.com/graphql` with `{"query":"mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}","variables":{"id":"<nodeId>"}}`. The node ID goes in `variables`, never spliced into the query. A 200 response with a non-empty `errors` array, or `isDraft` still true, throws `GitHubException` (redacted like every other one). Same auth header, timeouts and redirect rules as the REST calls.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.**
+  - `openPullRequestSendsDraftFlag`: the recorded body has `"draft":true`, and the number comes back.
+  - `openPullRequestForBranchFindsOpenPr` and `openPullRequestForBranchEmptyWhenNone`: the query has `head=<owner>:wisp/issue-7` and `state=open`.
+  - `updatePullRequestPatchesTitleAndBody`
+  - `markReadyForReviewSendsMutationWithVariables`: the node ID appears only in `variables`.
+  - `markReadyForReviewThrowsOnGraphqlErrors`: a 200 with `{"errors":[…]}` throws `GitHubException`, and the token isn't in the message.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: pull request gateway methods, with draft and ready-for-review`.
+
+---
+
+### Task 12: Prompt building and GitHub activities
 
 **Files:**
 - Create: `agent/PromptBuilder.java`, `src/main/resources/prompts/issue.md`, `github/GitHubActivities.java`, `github/GitHubActivitiesImpl.java`
@@ -514,7 +544,12 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
     - `RepoConfig readRepoConfig(IssueRef issue, String account)`: returns null if `.wisp.yml` is missing.
     - `IssueContext loadIssueContext(IssueRef issue, String account, String pauseSummary)`: keeps a comment iff `hasWriteAccess(author)`, cached per `(repo, login)` for 24h in memory. The body is always kept. `notPlannedBlockers` = closed blockers with `not_planned`.
     - `void postComment(IssueRef issue, String account, Marker marker, String text)`: scans the text first. On a leak it throws `SecretLeak.of(names)` without posting (the names are also carried as the failure's details, a `List<String>`).
-    - `int openPullRequest(IssueRef issue, String account, Workspace ws, String title, String summary)`: the body is `summary + "\n\nCloses #" + n`. It scans the title and body first.
+    - `int publishPullRequest(IssueRef issue, String account, Workspace ws, String title, String body, boolean inProgress)`: replaces `openPullRequest`. The final body is `body + "\n\nCloses #" + n`, and the final title is `"[In Progress] " + title` when `inProgress`. It scans the title and body first, then:
+      - no open PR for `ws.branch()`: opens one, as a draft when `inProgress`. If GitHub refuses the draft with a 422 (drafts aren't available on private repos under GitHub Free), it opens a normal PR with the same `[In Progress]` title instead;
+      - an open PR exists: updates its title and body, then, if it's a draft and `!inProgress`, calls `markReadyForReview`. An open PR that's already out of draft is never turned back into one.
+
+      It returns `record PublishedPr(int number, boolean draft)`, so the hand-back text can say "draft PR #m" or "PR #m" truthfully.
+    - **Agent-written text is untrusted when posted** (carried from the PR #10 review). `postComment` and `publishPullRequest` neutralize `@mentions` in the text they're given (`@` followed by a login or `org/team` character becomes `@` + U+200B, so nobody gets pinged) and cap the body at 60,000 characters. Wisp's own fixed wording, such as markers, is added after neutralizing.
 - `prompts/issue.md` is a template with `{{placeholders}}`. The wording is the builder's call, but the rules above must be in it.
 
 - [ ] **Step 1:** Implement. Cache `ProjectMeta` and `viewerLogin` per account for the process lifetime. Fetch `projectItems` **once per `findCandidates` call** and derive both the READY issues and the `PROJECT` signal from that one list. Never call `projectItemId` per candidate. `setStatus` and `stillPaused` may call `projectItems` once each. Gateway `IssueRef`s are already lowercase, so merge candidates by `IssueRef` equality.
@@ -532,13 +567,16 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
   - `setStatusLabelOnlyTouchesLabels`, `setStatusProjectOnlyMovesCard` and `setStatusBothDoesBoth`
   - `loadIssueContextDropsNonCollaboratorComments`
   - `postCommentWithTokenThrowsSecretLeakAndPostsNothing` (Review Focus 5)
-  - `openPullRequestAppendsClosesLine`
+  - `publishOpensDraftWithInProgressPrefix`: `inProgress = true` and no open PR gives a draft titled `[In Progress] …` whose body ends with `Closes #7`.
+  - `publishFallsBackToNormalPrWhenDraftRefused`: the draft open gets a 422. A normal PR is opened with the `[In Progress]` title, and the result has `draft = false`.
+  - `publishReusesDraftAndMarksReady`: an open draft exists and `inProgress = false`. The title and body are updated, `markReadyForReview` is called, and no new PR is opened.
+  - `publishNeutralizesMentions`: `@octocat` in the body is posted with a zero-width space after the `@`.
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: GitHub activities and prompt builder`.
 
 ---
 
-### Task 12: Notifications
+### Task 13: Notifications
 
 **Files:**
 - Create: `notify/NtfyClient.java`, `notify/NotifyActivities.java`, `notify/NotifyActivitiesImpl.java`
@@ -554,14 +592,14 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ---
 
-### Task 13: IssueWorkflow - claim, run, PR, hand-back
+### Task 14: IssueWorkflow - claim, run, PR, hand-back
 
 **Files:**
 - Create: `workflow/IssueWorkflow.java`, `workflow/IssueWorkflowImpl.java`, `workflow/ActivityStubs.java`, `workflow/SearchAttrs.java`
 - Test: `workflow/IssueWorkflowTest.java`
 
 **Interfaces:**
-- Consumes: every activity interface from Tasks 7-12, `IssueWorkflowInput`, `IssueResult`
+- Consumes: every activity interface from Tasks 7-13, `IssueWorkflowInput`, `IssueResult`
 - Produces:
   - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
   - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
@@ -574,37 +612,40 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
     - Why the extra 5 minutes: the activities enforce `runTimeout` (and 5m for the summary) themselves, then spend up to about 50s killing and sweeping the process group. Temporal's timeout must fire later, or the clear `AgentTimedOut`/`SetupFailed` reason is lost (found in the PR #10 review).
 
   Agent timeouts come from `IssueWorkflowInput`.
-- Flow (this task covers everything except pause, which is Task 14):
+- Flow (this task covers everything except pause, which is Task 15):
   1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
   2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
   3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
   4. Call `usageGate`. If it's non-null, `Workflow.sleep` until then.
   5. `prepareWorkspace`. Then `runSetup` if `setup` is set. Then `loadIssueContext`, `PromptBuilder.build` (pure, so it's called inside the workflow) and `runAgent`.
-  6. On `DONE`: `commitAll(commitMessage)`. If nothing was committed and `!hasCommitsAhead`, do an agent hand-back with `The agent reported done but made no changes.` Otherwise `push`, `openPullRequest`, `setStatus(IN_REVIEW)`, `notify("PR opened", …)`, `removeWorkspace`, and return `PR_OPENED`.
-  7. On `BLOCKED`: agent hand-back with the result's `handback` text.
+  6. On `DONE`: `commitAll(commitMessage)`. If nothing was committed and `!hasCommitsAhead`, do an agent hand-back with `The agent reported done but made no changes.` Otherwise `push`, `publishPullRequest(title = prTitle, body = summary, inProgress = false)`, `setStatus(IN_REVIEW)`, `notify("PR opened", …)`, `removeWorkspace`, and return `PR_OPENED`. On a continued branch, `publishPullRequest` reuses the hand-back draft and marks it ready, so there's still one PR per issue.
+  7. On `BLOCKED`: `commitAll(commitMessage, or "WIP on #<n>: waiting on a human" when it's blank)`. If `hasCommitsAhead`: `push`, then `publishPullRequest(title = the issue title, body = handback, inProgress = true)`, and the hand-back text gets a line `Work so far is in draft PR #<m>.` (or `PR #<m>` when it isn't a draft). Then the agent hand-back with the result's `handback` text. With no commits ahead, it's just the hand-back.
+     - **The PR step is best-effort here** (found in the PR #11 review). If `push` or `publishPullRequest` fails, the agent's hand-back still gets posted, with a line saying what failed instead of the PR link (`Couldn't publish the work so far: <reason>.`, plus `It's on branch wisp/issue-<n>.` when the push succeeded). The agent's explanation must never be lost to an infra hand-back. A `SecretLeak` from either step uses the generic secret-leak text instead of the agent's hand-back, since that text may be what leaked.
   8. Wrap steps 3-7 in `try/catch (ActivityFailure e)`. Anything else becomes an infra hand-back with `What broke: <phase>` followed by the root cause message (the tail).
-     - When the root cause is `SecretLeak`, the text is `Blocked: outgoing text contained <names>. Nothing was posted or pushed.`
+     - When the root cause is `SecretLeak`, the text is `Blocked: outgoing text contained <names>. That text was not posted.` It mustn't claim nothing was pushed: on the `BLOCKED` path the branch may already be pushed when the PR body is rejected.
      - The `SecretLeak` hand-back uses `Markers` directly. Its text must never include the original summary.
 - **Agent hand-back:** `postComment(HANDBACK attempt=priorHandbacks+1, text)`, `setStatus(NEEDS_HUMAN)`, `notify`, `removeWorkspace` (if one exists). Returns `HANDED_BACK`.
-- **Infra hand-back:** the same, but with the marker `INFRA_FAILURE`.
+- **Infra hand-back:** the same, but with the marker `INFRA_FAILURE`. It never opens or touches a PR, since the agent didn't decide anything.
 
 - [ ] **Step 1:** Implement. Keep the hand-back helpers as private methods.
 - [ ] **Step 2: Write the tests.** Use `TestWorkflowEnvironment` with time skipping. Register `SearchAttrs`. Register the activity mocks with `mock(X.class, withSettings().withoutAnnotations())` on both task queues:
-  - `happyPathOpensPrAndMovesToInReview`: verifies the order `setStatus(IN_PROGRESS)` → `prepareWorkspace` → `runAgent` → `commitAll` → `push` → `openPullRequest` → `setStatus(IN_REVIEW)`. Result `PR_OPENED`.
+  - `happyPathOpensPrAndMovesToInReview`: verifies the order `setStatus(IN_PROGRESS)` → `prepareWorkspace` → `runAgent` → `commitAll` → `push` → `publishPullRequest(inProgress = false)` → `setStatus(IN_REVIEW)`. Result `PR_OPENED`.
   - `blockerAtClaimUnclaimsAndPostsWaitingOn`: `setStatus(READY)` and `postWaitingOnOnce`. Result `UNCLAIMED`, and `runAgent` is never called.
-  - `blockedOutcomeHandsBackWithAttemptMarker`: `priorHandbacks = 1` gives a marker with `attempt=2` and `NEEDS_HUMAN`. Nothing is pushed.
+  - `blockedOutcomeHandsBackWithAttemptMarker`: `priorHandbacks = 1` gives a marker with `attempt=2` and `NEEDS_HUMAN`. With no commits ahead, nothing is pushed and no PR is touched.
+  - `blockedPrFailureStillPostsAgentHandback`: `publishPullRequest` throws a non-leak failure. The posted hand-back has the agent's text plus the `Couldn't publish` line, with an `HANDBACK` marker (not `INFRA_FAILURE`).
+  - `blockedWithChangesOpensDraftAndHandsBack`: `hasCommitsAhead` is true. Expect `push`, then `publishPullRequest(title = issue title, inProgress = true)`, then the hand-back comment mentioning the draft PR number.
   - `doneWithoutChangesHandsBack`
   - `agentFailureTwiceGivesInfraHandback`: `runAgent` throws `AgentRunFailed` on both attempts. Expect an `INFRA_FAILURE` marker, `NEEDS_HUMAN`, and it's called exactly 2 times (Review Focus 3).
   - `setupFailureGivesInfraHandbackWithTail`
   - `m3ConfigHandsBack`
-  - `secretLeakOnPrHandsBackGenerically`: `openPullRequest` throws `SecretLeak`. The posted text contains the secret name and not the summary (Review Focus 5).
+  - `secretLeakOnPrHandsBackGenerically`: `publishPullRequest` throws `SecretLeak`. The posted text contains the secret name and not the summary (Review Focus 5).
   - `usageGateSleepsBeforeRun`: the gate returns now + 3h. Assert `runAgent` is called only after the test env time passes 3h.
 - [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
 - [ ] **Step 4: Commit** with `feat: IssueWorkflow claim/run/PR/hand-back`.
 
 ---
 
-### Task 14: IssueWorkflow - usage pause and auto-resume
+### Task 15: IssueWorkflow - usage pause and auto-resume
 
 **Files:**
 - Modify: `workflow/IssueWorkflowImpl.java`
@@ -624,7 +665,7 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
   If `!autoResume`, it returns `PAUSED_WAITING_FOR_HUMAN`. Otherwise it sets phase `paused`, `Workflow.sleep` until `resumeAt + 2m`, then calls `stillPaused`:
   - False: return `HUMAN_TOOK_OVER` and touch nothing on GitHub.
-  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 13 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
+  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 14 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
 
   A pause never changes `priorHandbacks`.
 
@@ -635,12 +676,12 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
   - `humanTookOverEndsWithoutTouchingGitHub`: `stillPaused` gives false. Result `HUMAN_TOOK_OVER`, with no `setStatus`/`postComment` after the sleep.
   - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
-- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 13 tests still pass).
+- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 14 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
 
 ---
 
-### Task 15: PollWorkflow
+### Task 16: PollWorkflow
 
 **Files:**
 - Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
@@ -672,7 +713,7 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ---
 
-### Task 16: Temporal wiring - workers and schedule
+### Task 17: Temporal wiring - workers and schedule
 
 **Files:**
 - Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
@@ -698,7 +739,7 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ---
 
-### Task 17: Image, Compose and end-to-end check
+### Task 18: Image, Compose and end-to-end check
 
 **Files:**
 - Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
@@ -721,15 +762,15 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
     No `ANTHROPIC_API_KEY` anywhere.
   - **`ntfy`:** `binwiederhier/ntfy serve`, with a volume for its cache and port `8090:80`.
-- [ ] **Step 3: Write `docs/running.md`** in Mike's voice (use the write-like-mike skill). It covers six things:
-  - creating the token files (classic PAT for Mike, fine-grained for her org if allowed, no `workflow` scope; `claude setup-token` per person);
+- [ ] **Step 3: Write `docs/running.md`** with the write-like-mike skill. It covers six things:
+  - creating the token files (classic PAT for the `mike` account, fine-grained for the `stacey` account's org if allowed, no `workflow` scope; `claude setup-token` per person);
   - `chmod 600` on the credentials;
   - the `/srv/wisp` dirs (`agent-homes/<account>` owned by `agent`);
   - `docker compose up -d`;
   - subscribing to ntfy topics;
   - how to re-trigger after a pause or hand-back.
 - [ ] **Step 4: Verify locally.** Run `docker build -t wisp .`. Expected: the build succeeds. Then run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`.
-- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run with Mike, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
+- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
   - (a) Move a small issue ("add a line to README") to Ready for Claude. Within about 4 minutes the card goes to In progress, then a PR appears and the card goes to In review, with an ntfy push.
   - (b) An impossible issue gives a hand-back comment with `wisp:handback attempt=1`, Needs human, and a push.
   - (c) An issue blocked by an open issue gets exactly one "Waiting on" comment across 3 polls.
@@ -739,9 +780,9 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
 
 ---
 
-### Task 18 (optional, deferred): Overnight shutdown on Fly when idle
+### Task 19 (optional, deferred): Overnight shutdown on Fly when idle
 
-Not part of M1's critical path. Mike asked for this to be kept on the pile (2026-12-12). It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 15 and 16, if at all.
+Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 16 and 17, if at all.
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).

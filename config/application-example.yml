@@ -7,7 +7,7 @@ wisp:
       ntfy-topic: wisp-mike
       repos:                                 # allowlist - nothing outside it is touched
         - mikeciav/wisp
-      project:                               # optional - only Mike has a Project trigger
+      project:                               # optional - only the `mike` account has a Project trigger
         owner: mikeciav                      # user-owned Project
         number: 1                            # the Project's number
         status-field: Status

@@ -43,7 +43,23 @@ public interface GitHubGateway {
 
     void ensureLabel(String token, String repoFullName, String name, String color);
 
-    int openPullRequest(String token, String repoFullName, String head, String base, String title, String body);
+    /** An open pull request; {@code nodeId} is the GraphQL global ID. */
+    record PullRequest(int number, String nodeId, boolean draft, String title) {}
+
+    /** Opens a pull request (a draft when {@code draft}) and returns its number. */
+    int openPullRequest(String token, String repoFullName, String head, String base, String title, String body,
+                        boolean draft);
+
+    /** The open pull request whose head is {@code branch} in the repo's own owner, or empty. */
+    Optional<PullRequest> openPullRequestForBranch(String token, String repoFullName, String branch);
+
+    void updatePullRequest(String token, String repoFullName, int number, String title, String body);
+
+    /**
+     * Marks a draft pull request ready for review. REST has no endpoint for this, so it is the only
+     * GraphQL call in Wisp.
+     */
+    void markReadyForReview(String token, String pullRequestNodeId);
 
     /** Looks up the Status field and its options on a user-owned Projects v2 board (REST). */
     ProjectMeta projectMeta(String token, String owner, int number, String statusField);
