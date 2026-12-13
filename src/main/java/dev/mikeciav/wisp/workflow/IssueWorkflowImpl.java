@@ -45,6 +45,8 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     static final String NEEDS_M3 = "This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).";
     static final String NO_CHANGES = "The agent reported done but made no changes.";
     static final String CANCELLED = "The run was cancelled.";
+    /** How long after the usage reset a paused run resumes, so the reset has surely landed. */
+    static final Duration RESUME_MARGIN = Duration.ofMinutes(2);
 
     private final GitHubActivities gitHub = ActivityStubs.gitHub();
     private final GitActivities git = ActivityStubs.git();
@@ -56,8 +58,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     private IssueRef issue;
     private String account;
     private Workspace workspace;
-    /** Set once the DONE path has pushed, so a later failure can say where the work is. */
+    /** Set once the branch has been pushed, so a later failure can say where the work is. */
     private String pushedBranch;
+    /** Whether this run has labelled the issue {@code claude:paused} and not yet removed the label. */
+    private boolean pausedLabel;
     /** The step in progress, named for a human reading an infra hand-back. */
     private String step = "claiming the issue";
 
@@ -97,45 +101,51 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 return infraHandBack(NEEDS_M3);
             }
 
-            step = "checking usage";
-            Instant resumeAt = usage.usageGate(account, input.usagePauseAt());
-            if (resumeAt != null) {
-                Duration wait = Duration.between(Instant.ofEpochMilli(Workflow.currentTimeMillis()), resumeAt);
-                if (wait.isPositive()) {
-                    Workflow.sleep(wait);
+            String pauseSummary = null;
+            while (true) {
+                waitForUsage();
+
+                phase(SearchAttrs.PREPARING);
+                step = "preparing the workspace";
+                workspace = git.prepareWorkspace(issue, account);
+                if (config.setup() != null && !config.setup().isBlank()) {
+                    step = "running setup";
+                    ActivityStubs.runSetup(input.runTimeout(), input.heartbeatTimeout())
+                            .runSetup(account, workspace.path(), config.setup());
+                }
+
+                step = "loading the issue";
+                IssueContext context = gitHub.loadIssueContext(issue, account, pauseSummary);
+                String prompt = PromptBuilder.build(context, workspace);
+
+                phase(SearchAttrs.RUNNING);
+                step = "running the agent";
+                AgentActivities agent = ActivityStubs.runAgent(input.runTimeout(), input.heartbeatTimeout());
+                AgentOutcome outcome = agent.runAgent(
+                        new AgentRequest(account, workspace.path(), prompt, input.usagePauseAt()));
+
+                switch (outcome.status()) {
+                    case DONE -> {
+                        return done(outcome);
+                    }
+                    case BLOCKED -> {
+                        return blocked(outcome, context);
+                    }
+                    case PAUSED -> {
+                        Instant resetsAt = resetsAt(outcome);
+                        pauseSummary = pause(outcome, resetsAt);
+                        IssueResult ended = waitForReset(resetsAt);
+                        if (ended != null) {
+                            return ended;
+                        }
+                    }
                 }
             }
-
-            phase(SearchAttrs.PREPARING);
-            step = "preparing the workspace";
-            workspace = git.prepareWorkspace(issue, account);
-            if (config.setup() != null && !config.setup().isBlank()) {
-                step = "running setup";
-                ActivityStubs.runSetup(input.runTimeout(), input.heartbeatTimeout())
-                        .runSetup(account, workspace.path(), config.setup());
-            }
-
-            step = "loading the issue";
-            IssueContext context = gitHub.loadIssueContext(issue, account, null);
-            String prompt = PromptBuilder.build(context, workspace);
-
-            phase(SearchAttrs.RUNNING);
-            step = "running the agent";
-            AgentActivities agent = ActivityStubs.runAgent(input.runTimeout(), input.heartbeatTimeout());
-            AgentOutcome outcome = agent.runAgent(
-                    new AgentRequest(account, workspace.path(), prompt, input.usagePauseAt()));
-
-            return switch (outcome.status()) {
-                case DONE -> done(outcome);
-                case BLOCKED -> blocked(outcome, context);
-                // Pausing at the usage limit is not handled by this workflow yet; give the issue back instead.
-                case PAUSED -> infraHandBack("What broke: running the agent\n\n"
-                        + "The run stopped at the usage limit before the agent finished.");
-            };
         } catch (ActivityFailure | CanceledFailure e) {
             if (cancelRequested()) {
                 // The hand-back runs detached, so it still happens; the workflow then ends as cancelled.
-                infraHandBack(CANCELLED);
+                infraHandBack(pushedBranch == null ? CANCELLED
+                        : CANCELLED + "\n\nThe work is on branch " + pushedBranch + ".");
                 throw canceledFailure(e);
             }
             if (e instanceof CanceledFailure cancelled) {
@@ -149,6 +159,101 @@ public class IssueWorkflowImpl implements IssueWorkflow {
             return infraHandBack("What broke: " + step + "\n\n" + fenced(causeMessage((ActivityFailure) e))
                     + branchLine);
         }
+    }
+
+    /** Sleeps until the usage gate says the account has headroom again. */
+    private void waitForUsage() {
+        step = "checking usage";
+        Instant resumeAt = usage.usageGate(account, input.usagePauseAt());
+        if (resumeAt != null) {
+            sleepUntil(resumeAt);
+        }
+    }
+
+    private static void sleepUntil(Instant when) {
+        Duration wait = Duration.between(Instant.ofEpochMilli(Workflow.currentTimeMillis()), when);
+        if (wait.isPositive()) {
+            Workflow.sleep(wait);
+        }
+    }
+
+    /** When the usage window resets; half an hour from now when the run didn't say. */
+    private static Instant resetsAt(AgentOutcome outcome) {
+        return outcome.resumeAt() != null ? outcome.resumeAt()
+                : Instant.ofEpochMilli(Workflow.currentTimeMillis()).plus(Duration.ofMinutes(30));
+    }
+
+    /**
+     * Saves the paused run: summarizes it, pushes the work as a WIP commit, tells the issue where it is and when
+     * the run resumes, labels it {@code claude:paused} and frees the workspace. Returns the summary for the next
+     * run's prompt. A pause never counts as a hand-back.
+     */
+    private String pause(AgentOutcome outcome, Instant resetsAt) {
+        phase(SearchAttrs.PAUSING);
+        step = "summarizing the paused run";
+        String summary = ActivityStubs.summarize().summarizeProgress(account, workspace.path(),
+                outcome.sessionId(), outcome.streamLogPath());
+
+        step = "committing the paused work";
+        git.commitAll(workspace.path(), "WIP: paused at usage limit");
+        step = "pushing the paused work";
+        git.push(workspace, account);
+        pushedBranch = workspace.branch();
+
+        step = "posting the pause comment";
+        Marker marker = new Marker(MarkerType.PAUSED, Map.of("resets", resetsAt.toString()));
+        String resume = input.autoResume()
+                ? "The usage limit resets at " + resetsAt + ". Wisp expects to resume at "
+                        + resetsAt.plus(RESUME_MARGIN) + "."
+                : "The usage limit resets at " + resetsAt + ". Auto-resume is off, so re-trigger the issue to "
+                        + "continue.";
+        String footer = "Work so far: " + branchUrl() + "\n\n" + resume;
+        try {
+            patientGitHub.postComment(issue, account, marker,
+                    "Paused at the usage limit.\n\n" + orDefault(summary, "(no summary)") + "\n\n" + footer);
+        } catch (ActivityFailure e) {
+            List<String> leaked = leakedNames(e);
+            if (leaked == null) {
+                throw e;
+            }
+            // The summary may be what leaked, so none of it is posted.
+            patientGitHub.postComment(issue, account, marker,
+                    "Paused at the usage limit.\n\n" + leakText(leaked) + "\n\n" + footer);
+            summary = null;
+        }
+
+        step = "labelling the issue paused";
+        pausedLabel = true;
+        patientGitHub.setPaused(issue, account, true);
+        notifyQuietly("Paused at usage limit", issue.repoFullName() + "#" + issue.number() + " paused until "
+                + resetsAt + ".", issueUrl());
+        removeWorkspaceQuietly();
+        return summary;
+    }
+
+    /**
+     * With auto-resume, sleeps until just after the reset, then resumes only when nobody has touched the pause.
+     * Returns the workflow's result when it ends here, or null to run the agent again.
+     */
+    private IssueResult waitForReset(Instant resetsAt) {
+        phase(SearchAttrs.PAUSED);
+        if (!input.autoResume()) {
+            return IssueResult.PAUSED_WAITING_FOR_HUMAN;
+        }
+        step = "waiting for the usage limit to reset";
+        sleepUntil(resetsAt.plus(RESUME_MARGIN));
+
+        step = "checking the pause";
+        if (!patientGitHub.stillPaused(issue, account, input.candidate().signals())) {
+            // A human took over: the label, card and branch are theirs now.
+            pausedLabel = false;
+            return IssueResult.HUMAN_TOOK_OVER;
+        }
+        step = "resuming";
+        patientGitHub.setPaused(issue, account, false);
+        pausedLabel = false;
+        notifyQuietly("Resuming", issue.repoFullName() + "#" + issue.number() + " is running again.", issueUrl());
+        return null;
     }
 
     private static boolean cancelRequested() {
@@ -262,6 +367,14 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     private IssueResult handBack(Marker marker, String text) {
         Workflow.newDetachedCancellationScope(() -> {
             phase(SearchAttrs.HANDED_BACK);
+            if (pausedLabel) {
+                try {
+                    patientGitHub.setPaused(issue, account, false);
+                    pausedLabel = false;
+                } catch (ActivityFailure e) {
+                    log.error("Could not remove claude:paused from {}: {}", issue, causeMessage(e));
+                }
+            }
             try {
                 patientGitHub.postComment(issue, account, marker, text);
             } catch (ActivityFailure e) {
@@ -293,6 +406,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         try {
             notifier.notify(account, title, message, url);
         } catch (ActivityFailure e) {
+            if (cancelRequested()) {
+                // Cancelled mid-step: stop here and let the hand-back run.
+                throw e;
+            }
             log.warn("Could not send the '{}' notification for {}", title, issue, e);
         }
     }
@@ -304,6 +421,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         try {
             git.removeWorkspace(workspace);
         } catch (ActivityFailure e) {
+            if (cancelRequested()) {
+                // The hand-back's own detached removal takes care of it.
+                throw e;
+            }
             log.warn("Could not remove the workspace for {}", issue, e);
         }
         workspace = null;
@@ -315,6 +436,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
 
     private String issueUrl() {
         return "https://github.com/" + issue.repoFullName() + "/issues/" + issue.number();
+    }
+
+    private String branchUrl() {
+        return "https://github.com/" + issue.repoFullName() + "/tree/" + workspace.branch();
     }
 
     private String prUrl(int number) {
