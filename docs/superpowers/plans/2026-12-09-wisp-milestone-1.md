@@ -40,10 +40,10 @@
 ## Review Focus
 
 1. **An issue matched by both triggers in one poll:** one `Candidate` with both signals, and one workflow started. Pinned in Task 12 (`findCandidatesMergesBothTriggersIntoOneCandidate`).
-2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 16.
-3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 14.
+2. **A poll that finds an issue whose workflow is already running** (e.g. someone dragged the card back to Ready mid-run): `startIssueWorkflow` swallows `WorkflowExecutionAlreadyStarted`, with no second run and no error. Pinned in Task 15.
+3. **Claude exits without a valid result file, or crashes:** the run fails, Temporal retries once, then the issue gets an `infra-failure` hand-back and is never left "In progress". Pinned in Tasks 9 and 13.
 4. **Wisp restarts mid-run:** the retried attempt calls `prepareWorkspace` again on a dirty, existing worktree, and gets a clean one. Pinned in Task 7.
-5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 12 and 14.
+5. **The agent's summary or handback text contains a token value:** nothing with the value is posted. The issue gets a generic `infra-failure` hand-back naming the secret. Pinned in Tasks 12 and 13.
 
 ---
 
@@ -68,7 +68,7 @@ src/main/java/dev/mikeciav/wisp/
              SetprivSandbox.java, NoSandbox.java, ClaudeCliRunner.java, PromptBuilder.java,
              AgentActivities.java, AgentActivitiesImpl.java,
              UsageActivities.java, UsageActivitiesImpl.java
-  notify/    NtfyClient.java, NotifyActivities.java, NotifyActivitiesImpl.java
+  notify/    NotifyActivities.java, LogNotifyActivities.java (NtfyClient.java, NotifyActivitiesImpl.java in deferred Task 19)
   workflow/  IssueWorkflow.java, IssueWorkflowImpl.java, PollWorkflow.java,
              PollWorkflowImpl.java, PollActivities.java, PollActivitiesImpl.java,
              ActivityStubs.java, SearchAttrs.java
@@ -97,7 +97,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
   - `spring-boot-maven-plugin` and `maven-enforcer-plugin` (`requireJavaVersion [25,)`)
 
   Ignore `target/` and `*.env`. Then run `./mvnw dependency:tree`. Expected: one version each of `jackson-databind`, `guava` and `micrometer-core`.
-- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 17, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
+- [ ] **Step 2: Write the test.** `WispApplicationTest.contextLoads()` is a `@SpringBootTest(properties = "spring.temporal.connection.target=local")` test with an empty body. Wisp builds its own workers in Task 16, so make sure the starter doesn't create or start any. That's the default unless `spring.temporal.workers` or `workers-auto-discovery` is configured, so leave both unset.
 - [ ] **Step 3:** Add `WispApplication` (`@SpringBootApplication`, `@ConfigurationPropertiesScan`).
 - [ ] **Step 4:** Run `./mvnw test`. Expected: PASS (the enforcer passes on Java 25).
 - [ ] **Step 5: Commit** with `git add -A && git commit -m "chore: Maven + Spring Boot + Temporal skeleton"`.
@@ -125,7 +125,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
     - `AccountProperties get(String account)`
     - `String githubToken(String account)` and `String claudeToken(String account)`, both trimmed file contents
     - `Map<String,String> namedSecretValues()`, which returns every account's tokens as name to value (for example "mike github token")
-  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 17's `ScheduleBootstrap`) runs.
+  - `StartupGuard.check(Map<String,String> env, WispProperties props)` throws `IllegalStateException`. Run it during context refresh (a bean's `@PostConstruct`), with the env injected via a `GuardEnv` bean that defaults to `System.getenv()`, so it fails before any `ApplicationRunner` (e.g. Task 16's `ScheduleBootstrap`) runs.
 
 - [ ] **Step 1:** Implement the records, the registry and the guard. Copy the spec's config block, translated to the `accounts` shape, into `config/application-example.yml`.
 - [ ] **Step 2: Write the tests.**
@@ -214,7 +214,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Tasks 6 and 13 reuse it.)
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Task 6 and the deferred notifications task (Task 19) reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -277,7 +277,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ### Task 6a: Deploy smoke test on Fly.io
 
-The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 18 forward, and Task 18 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 17 forward, and Task 17 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
 
 **Files:**
 - Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
@@ -309,7 +309,7 @@ The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NU
   - `[env]`: `SPRING_PROFILES_ACTIVE = "fly"` and `SPRING_TEMPORAL_CONNECTION_TARGET = "wisp-ap-temporal.internal:7233"`.
   - Two `[[files]]` entries mount Fly secrets as files, so the token-file design is unchanged: `guest_path = "/run/secrets/mike_github_pat"`, `secret_name = "MIKE_GITHUB_PAT"`, and `/run/secrets/mike_claude_token` with `MIKE_CLAUDE_TOKEN`.
 - **`application-fly.yml`:**
-  - `spring.main.keep-alive: true` keeps the JVM up until Task 17's workers do.
+  - `spring.main.keep-alive: true` keeps the JVM up until Task 16's workers do.
   - `wisp.self-check.enabled: true`.
   - One account, `mike`, with token files at the paths above, `ntfy-topic: wisp-mike`, `repos: [mikeciav/wisp]` and `project: {owner: mikeciav, number: 1}`. That project is read-only for the smoke test.
   - Paths stay at the defaults (`/srv/wisp/...`).
@@ -577,30 +577,15 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 13: Notifications
+### Task 13: IssueWorkflow - claim, run, PR, hand-back
 
 **Files:**
-- Create: `notify/NtfyClient.java`, `notify/NotifyActivities.java`, `notify/NotifyActivitiesImpl.java`
-- Test: `notify/NtfyClientTest.java`
-
-**Interfaces:**
-- Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
-
-- [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the tests** with `StubHttpServer`: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
-- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
-- [ ] **Step 4: Commit** with `feat: ntfy notifications`.
-
----
-
-### Task 14: IssueWorkflow - claim, run, PR, hand-back
-
-**Files:**
-- Create: `workflow/IssueWorkflow.java`, `workflow/IssueWorkflowImpl.java`, `workflow/ActivityStubs.java`, `workflow/SearchAttrs.java`
+- Create: `workflow/IssueWorkflow.java`, `workflow/IssueWorkflowImpl.java`, `workflow/ActivityStubs.java`, `workflow/SearchAttrs.java`, `notify/NotifyActivities.java`, `notify/LogNotifyActivities.java`
 - Test: `workflow/IssueWorkflowTest.java`
 
 **Interfaces:**
-- Consumes: every activity interface from Tasks 7-13, `IssueWorkflowInput`, `IssueResult`
+- Consumes: every activity interface from Tasks 7-12, `IssueWorkflowInput`, `IssueResult`
+- Creates: `notify/NotifyActivities.java` (`@ActivityInterface` with `void notify(String account, String title, String message, String clickUrl)`) and `notify/LogNotifyActivities.java`, an implementation that only logs the title and link at INFO. Push notifications are deferred to Task 19, which swaps in the ntfy implementation without touching the workflows.
 - Produces:
   - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
   - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
@@ -613,7 +598,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
     - Why the extra 5 minutes: the activities enforce `runTimeout` (and 5m for the summary) themselves, then spend up to about 50s killing and sweeping the process group. Temporal's timeout must fire later, or the clear `AgentTimedOut`/`SetupFailed` reason is lost (found in the PR #10 review).
 
   Agent timeouts come from `IssueWorkflowInput`.
-- Flow (this task covers everything except pause, which is Task 15):
+- Flow (this task covers everything except pause, which is Task 14):
   1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
   2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
   3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
@@ -646,7 +631,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 15: IssueWorkflow - usage pause and auto-resume
+### Task 14: IssueWorkflow - usage pause and auto-resume
 
 **Files:**
 - Modify: `workflow/IssueWorkflowImpl.java`
@@ -666,7 +651,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
   If `!autoResume`, it returns `PAUSED_WAITING_FOR_HUMAN`. Otherwise it sets phase `paused`, `Workflow.sleep` until `resumeAt + 2m`, then calls `stillPaused`:
   - False: return `HUMAN_TOOK_OVER` and touch nothing on GitHub.
-  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 14 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
+  - True: `setPaused(false)`, `notify("Resuming", …)`, then loop back to step 4 of Task 13 (gate, prepare, run). Pass `pauseSummary = summary` into `loadIssueContext`.
 
   A pause never changes `priorHandbacks`.
 
@@ -677,12 +662,12 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
   - `humanTookOverEndsWithoutTouchingGitHub`: `stillPaused` gives false. Result `HUMAN_TOOK_OVER`, with no `setStatus`/`postComment` after the sleep.
   - `autoResumeOffEndsAfterPause`: result `PAUSED_WAITING_FOR_HUMAN`, with no sleep.
   - `pauseDoesNotIncrementHandbackAttempt`: pause, resume, then `BLOCKED` gives a marker with `attempt=priorHandbacks+1`.
-- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 14 tests still pass).
+- [ ] **Step 3:** Run `./mvnw test -Dtest='IssueWorkflow*'`. Expected: PASS (the Task 13 tests still pass).
 - [ ] **Step 4: Commit** with `feat: pause at usage limit and auto-resume`.
 
 ---
 
-### Task 16: PollWorkflow
+### Task 15: PollWorkflow
 
 **Files:**
 - Create: `workflow/PollWorkflow.java`, `workflow/PollWorkflowImpl.java`, `workflow/PollActivities.java`, `workflow/PollActivitiesImpl.java`
@@ -714,7 +699,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 17: Temporal wiring - workers and schedule
+### Task 16: Temporal wiring - workers and schedule
 
 **Files:**
 - Create: `temporal/TemporalWorkers.java`, `temporal/ScheduleBootstrap.java`
@@ -725,7 +710,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 - Consumes: every workflow and activity implementation
 - Produces:
   - `TemporalWorkers` (`@Configuration`). It uses the starter only for the `WorkflowClient`/connection (`spring.temporal.connection.target`, default `temporal:7233`), and builds its own `WorkerFactory` with two workers:
-    - `wisp`: `PollWorkflowImpl`, `IssueWorkflowImpl`, `GitHubActivitiesImpl`, `GitActivitiesImpl`, `NotifyActivitiesImpl`, `UsageActivitiesImpl` and `PollActivitiesImpl`.
+    - `wisp`: `PollWorkflowImpl`, `IssueWorkflowImpl`, `GitHubActivitiesImpl`, `GitActivitiesImpl`, `LogNotifyActivities`, `UsageActivitiesImpl` and `PollActivitiesImpl`.
     - `wisp-agent`: `AgentActivitiesImpl` with `WorkerOptions.setMaxConcurrentActivityExecutionSize(agent.maxConcurrent)`.
 
     Expose `static WorkerOptions agentWorkerOptions(int max)` for the test. The factory starts on `ApplicationReadyEvent`, unless `wisp.workers.enabled=false` (as in tests).
@@ -740,14 +725,14 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 18: Image, Compose and end-to-end check
+### Task 17: Image, Compose and end-to-end check
 
 **Files:**
 - Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
 
 **Interfaces:**
 - Consumes: the built jar (`./mvnw package`)
-- Produces: `docker compose up -d` on the NUC runs `temporal`, `wisp` and `ntfy`.
+- Produces: `docker compose up -d` on the NUC runs `temporal` and `wisp`. The `ntfy` service is added by Task 19.
 
 - [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Maven/JDK 25 build stage (`eclipse-temurin:25-jdk` running `./mvnw -B package -DskipTests`), then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
   - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
@@ -762,13 +747,11 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
     - `./config/application.yml:/app/config/application.yml:ro`
 
     No `ANTHROPIC_API_KEY` anywhere.
-  - **`ntfy`:** `binwiederhier/ntfy serve`, with a volume for its cache and port `8090:80`.
 - [ ] **Step 3: Write `docs/running.md`** with the write-like-mike skill. It covers six things:
   - creating the token files (classic PAT for the `mike` account, fine-grained for the `stacey` account's org if allowed, no `workflow` scope; `claude setup-token` per person);
   - `chmod 600` on the credentials;
   - the `/srv/wisp` dirs (`agent-homes/<account>` owned by `agent`);
   - `docker compose up -d`;
-  - subscribing to ntfy topics;
   - how to re-trigger after a pause or hand-back.
 - [ ] **Step 4: Verify locally.** Run `docker build -t wisp .`. Expected: the build succeeds. Then run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`.
 - [ ] **Step 5: Verify end to end on the NUC.** This is a manual run, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
@@ -781,9 +764,9 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 19 (optional, deferred): Overnight shutdown on Fly when idle
+### Task 18 (optional, deferred): Overnight shutdown on Fly when idle
 
-Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 16 and 17, if at all.
+Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 15 and 16, if at all.
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).
@@ -793,6 +776,24 @@ Not part of M1's critical path, and it stays on the pile. It only matters while 
 - **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly scale count 0` on both apps only when idle. A 07:00 run scales both back to 1 (Temporal first).
 - **Needs:** a Fly token that can SSH into and scale both apps (today's deploy token covers only `wisp-ap`).
 - **Accepted trade-off:** an issue labeled after shutdown waits until the morning start. Waking on a label would need webhooks, which v1 doesn't use.
+
+---
+
+### Task 19 (deferred): Notifications (ntfy)
+
+Deferred until the core flow works end to end. A finished implementation is parked on branch `m1/t13-notifications` (commit `f3bd9f8`, 244 tests passing at the time). It sends redacted, RFC 2047-safe titles, never fails a workflow, and skips accounts without a topic. To finish this task: rebase that branch, replace `LogNotifyActivities` with `NotifyActivitiesImpl` in the worker wiring, add the `ntfy` Compose service (`binwiederhier/ntfy serve`, a cache volume, port `8090:80`), and add subscribing to topics to `docs/running.md`.
+
+**Files:**
+- Create: `notify/NtfyClient.java`, `notify/NotifyActivitiesImpl.java` (`NotifyActivities` already exists from Task 13)
+- Test: `notify/NtfyClientTest.java`
+
+**Interfaces:**
+- Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests** with `StubHttpServer`: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: ntfy notifications`.
 
 ---
 

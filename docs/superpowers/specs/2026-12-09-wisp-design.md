@@ -405,6 +405,8 @@ The labels Wisp uses are `claude:auto` (the trigger), `claude:working`, `claude:
 
 ## Notifications
 
+Push notifications are deferred: milestone 1 logs each notification event instead of sending it, and the ntfy integration below lands after the core flow works end to end.
+
 GitHub doesn't notify you about comments posted under your own account, so Wisp sends its own notifications through a self-hosted **ntfy** server in the Compose stack. Each account has a topic, and each person subscribes to theirs in the ntfy phone app. Wisp sends a notification for four events:
 
 - a hand-back (with the issue link)
