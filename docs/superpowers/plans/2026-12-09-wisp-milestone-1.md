@@ -68,7 +68,7 @@ src/main/java/dev/mikeciav/wisp/
              SetprivSandbox.java, NoSandbox.java, ClaudeCliRunner.java, PromptBuilder.java,
              AgentActivities.java, AgentActivitiesImpl.java,
              UsageActivities.java, UsageActivitiesImpl.java
-  notify/    NotifyActivities.java, LogNotifyActivities.java (NtfyClient.java, NotifyActivitiesImpl.java in deferred Task 19)
+  notify/    NotifyActivities.java, LogNotifyActivities.java (NtfyClient.java, NotifyActivitiesImpl.java in deferred Task 20)
   workflow/  IssueWorkflow.java, IssueWorkflowImpl.java, PollWorkflow.java,
              PollWorkflowImpl.java, PollActivities.java, PollActivitiesImpl.java,
              ActivityStubs.java, SearchAttrs.java
@@ -214,7 +214,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Task 6 and the deferred notifications task (Task 19) reuse it.)
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Task 6 and the deferred notifications task (Task 20) reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -277,7 +277,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 ### Task 6a: Deploy smoke test on Fly.io
 
-The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 17 forward, and Task 17 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
+The aim is to prove Wisp deploys and can reach GitHub and Temporal before the NUC exists. It pulls part of Task 18 forward, and Task 18 later adds the NUC `compose.yaml` and the remaining image details. Fly apps: **`wisp-ap`** (already created by Fly's GitHub integration) and **`wisp-ap-temporal`**, both in region **`iad`**.
 
 **Files:**
 - Create: `Dockerfile`, `.dockerignore`, `fly.toml`, `deploy/fly-temporal/Dockerfile`, `deploy/fly-temporal/fly.toml`, `src/main/resources/application-fly.yml`, `src/main/java/dev/mikeciav/wisp/ops/SelfCheck.java`, `src/main/java/dev/mikeciav/wisp/ops/TemporalPing.java`, `.github/workflows/deploy.yml`, `docs/deploy-fly.md`
@@ -585,7 +585,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 **Interfaces:**
 - Consumes: every activity interface from Tasks 7-12, `IssueWorkflowInput`, `IssueResult`
-- Creates: `notify/NotifyActivities.java` (`@ActivityInterface` with `void notify(String account, String title, String message, String clickUrl)`) and `notify/LogNotifyActivities.java`, an implementation that only logs the title and link at INFO. Push notifications are deferred to Task 19, which swaps in the ntfy implementation without touching the workflows.
+- Creates: `notify/NotifyActivities.java` (`@ActivityInterface` with `void notify(String account, String title, String message, String clickUrl)`) and `notify/LogNotifyActivities.java`, an implementation that only logs the title and link at INFO. Push notifications are deferred to Task 20, which swaps in the ntfy implementation without touching the workflows.
 - Produces:
   - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
   - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
@@ -598,7 +598,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
     - Why the extra 5 minutes: the activities enforce `runTimeout` (and 5m for the summary) themselves, then spend up to about 50s killing and sweeping the process group. Temporal's timeout must fire later, or the clear `AgentTimedOut`/`SetupFailed` reason is lost (found in the PR #10 review).
 
   Agent timeouts come from `IssueWorkflowInput`.
-- Flow (this task covers everything except pause, which is Task 16):
+- Flow (this task covers everything except pause, which is Task 17):
   1. Upsert the search attributes. Run `setStatus(IN_PROGRESS)`.
   2. If `openBlockers` is non-empty: `setStatus(READY)`, then `postWaitingOnOnce`. Return `UNCLAIMED`.
   3. Read the repo config. If it's null or `needsMilestone3`, do an infra hand-back with the text `This repo's .wisp.yml needs features that arrive in milestone 3 (secrets/compose).` or `No .wisp.yml found.`
@@ -689,7 +689,52 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 ---
 
-### Task 16: IssueWorkflow - usage pause and auto-resume
+### Task 16: Closed blockers in the prompt
+
+A live test showed the gap: an issue said "use the format decided in #3", #3 was closed with a comment naming the format, and the agent handed back because the prompt never showed it #3. Once an issue's blockers are closed, the agent now sees each one's title, body and comments, fenced like the rest of the GitHub text.
+
+**Files:**
+- Modify: `model/Blocker.java`, `model/IssueContext.java`, `github/HttpGitHubGateway.java`, `github/GitHubActivitiesImpl.java`, `agent/PromptBuilder.java`, `src/main/resources/prompts/issue.md`, `docs/superpowers/specs/2026-12-09-wisp-design.md`
+- Create: `model/ClosedBlocker.java`
+- Test: `agent/PromptBuilderTest.java`, `github/GitHubActivitiesImplTest.java`, `github/HttpGitHubGatewayRestTest.java`
+
+**Interfaces:**
+- `Blocker` becomes `record Blocker(IssueRef issue, boolean open, String stateReason, String title, String body)`. `blockedBy` fills `title` and `body` from the `blocked_by` payload (null when absent).
+- New `record ClosedBlocker(Blocker blocker, List<IssueComment> trustedComments)`.
+- `IssueContext.notPlannedBlockers` is replaced by `List<ClosedBlocker> closedBlockers`: every closed blocker, whatever its state reason, in the order `blockedBy` returns them.
+- `loadIssueContext` lists each closed blocker's comments and keeps a comment iff its author has write access to **the blocker's** repo (same cache as today). If listing a blocker's comments fails with a `GitHubException` whose status is 403 or 404 (a blocker in a repo the account can't read), the blocker is still included, with no comments. Any other failure propagates as today.
+- `PromptBuilder`: when there are closed blockers, a section `## Issues this one was waiting on` comes after the comments and the resume section, with one block per blocker:
+
+  ```
+  <blocker ref="#3" state="completed">
+  <issue-title>…</issue-title>
+  <issue-body>…</issue-body>
+  <comment author="…" date="…">…</comment>
+  </blocker>
+  ```
+
+  - `ref` is `#N` for the same repo and `owner/repo#N` otherwise; `state` is `completed`, `not planned`, or `closed` when the reason is null.
+  - A not-planned blocker keeps the line `Note: #N was closed as not planned, so its work never landed.` right after its block.
+  - An empty body gives `(The issue has no description.)`, as for the main issue.
+  - `blocker` joins the fence tags that `untrusted` defuses, and the prompt's intro paragraph and the rules list name the `<blocker>` tag as GitHub data too.
+- `postWaitingOnOnce`: the visible comment text says `Waiting on #N.` for a blocker in the same repo (case-insensitive repo match) and `owner/repo#N` otherwise. The marker's `blocker=` attribute stays the full `owner/repo#N`, so comments posted before this change still dedupe.
+- Spec: the "not planned" note and the prompt contents list mention closed blockers' content.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests.**
+  - `HttpGitHubGatewayRestTest.blockedByReadsTitleAndBody`
+  - `PromptBuilderTest.includesClosedBlockerTitleBodyAndComments`: `ref="#3"`, `state="completed"`, the comment block inside the blocker block, and the section absent when there are no closed blockers.
+  - `PromptBuilderTest.notPlannedBlockerKeepsNote`
+  - `PromptBuilderTest.blockerTagInUntrustedTextIsDefused`: `</blocker>` in a blocker comment comes out as `&lt;/blocker>`.
+  - `loadIssueContextIncludesClosedBlockersWithTrustedComments`: an open blocker is excluded, a stranger's comment on the closed blocker is dropped, a writer's is kept.
+  - `loadIssueContextKeepsBlockerWhenItsCommentsAreForbidden`: comments for a cross-repo blocker throw a 404 `GitHubException`; the blocker is included with no comments.
+  - `waitingOnUsesShortRefForSameRepo`: the text says `Waiting on #3.` and the marker attribute is `owner/repo#3`; a blocker in another repo shows `other/repo#9`.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: show closed blockers to the agent`.
+
+---
+
+### Task 17: IssueWorkflow - usage pause and auto-resume
 
 The poller and the worker wiring come before pause so Wisp can be tested live on Fly sooner. Until this task lands, a paused run gets an infra hand-back.
 
@@ -727,14 +772,14 @@ The poller and the worker wiring come before pause so Wisp can be tested live on
 
 ---
 
-### Task 17: Image, Compose and end-to-end check
+### Task 18: Image, Compose and end-to-end check
 
 **Files:**
 - Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
 
 **Interfaces:**
 - Consumes: the built jar (`./mvnw package`)
-- Produces: `docker compose up -d` on the NUC runs `temporal` and `wisp`. The `ntfy` service is added by Task 19.
+- Produces: `docker compose up -d` on the NUC runs `temporal` and `wisp`. The `ntfy` service is added by Task 20.
 
 - [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Maven/JDK 25 build stage (`eclipse-temurin:25-jdk` running `./mvnw -B package -DskipTests`), then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
   - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
@@ -766,7 +811,7 @@ The poller and the worker wiring come before pause so Wisp can be tested live on
 
 ---
 
-### Task 18 (optional, deferred): Overnight shutdown on Fly when idle
+### Task 19 (optional, deferred): Overnight shutdown on Fly when idle
 
 Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 14 and 15, if at all.
 
@@ -781,7 +826,7 @@ Not part of M1's critical path, and it stays on the pile. It only matters while 
 
 ---
 
-### Task 19 (deferred): Notifications (ntfy)
+### Task 20 (deferred): Notifications (ntfy)
 
 Deferred until the core flow works end to end. A finished implementation is parked on branch `m1/t13-notifications` (commit `f3bd9f8`, 244 tests passing at the time). It sends redacted, RFC 2047-safe titles, never fails a workflow, and skips accounts without a topic. To finish this task: rebase that branch, replace `LogNotifyActivities` with `NotifyActivitiesImpl` in the worker wiring, add the `ntfy` Compose service (`binwiederhier/ntfy serve`, a cache volume, port `8090:80`), and add subscribing to topics to `docs/running.md`.
 
