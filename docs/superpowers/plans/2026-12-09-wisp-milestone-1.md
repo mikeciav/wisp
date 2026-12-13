@@ -568,9 +568,10 @@ Task 9 was split in two on 2026-12-12 (Mike): this task is the sandbox, the runn
   - `ActivityStubs`: options per interface.
     - GitHub, notify and usage: startToClose 1m, max 5 attempts, non-retryable `SecretLeak`.
     - Git: startToClose 10m, max 3 attempts, non-retryable `SecretLeak`.
-    - Agent `runAgent`: queue `wisp-agent`, startToClose = `runTimeout`, heartbeat = `heartbeatTimeout`, max 2 attempts.
-    - `runSetup`: queue `wisp-agent`, startToClose 30m, 1 attempt.
-    - `summarizeProgress`: queue `wisp-agent`, startToClose 5m, 1 attempt.
+    - Agent `runAgent`: queue `wisp-agent`, startToClose = `runTimeout` + 5m, heartbeat = `heartbeatTimeout`, max 2 attempts, non-retryable `AgentTimedOut` and `SecretLeak`.
+    - `runSetup`: queue `wisp-agent`, startToClose = `runTimeout` + 5m, heartbeat = `heartbeatTimeout`, 1 attempt.
+    - `summarizeProgress`: queue `wisp-agent`, startToClose 10m, 1 attempt.
+    - Why the extra 5 minutes: the activities enforce `runTimeout` (and 5m for the summary) themselves, then spend up to about 50s killing and sweeping the process group. Temporal's timeout must fire later, or the clear `AgentTimedOut`/`SetupFailed` reason is lost (found in the PR #10 review).
 
   Agent timeouts come from `IssueWorkflowInput`.
 - Flow (this task covers everything except pause, which is Task 14):

@@ -55,13 +55,14 @@ public class ClaudeCliRunner {
 
     /**
      * {@code lastUsage} is the latest usage snapshot, or, once paused, the snapshot that triggered the pause.
-     * {@code outputTail} is the redacted end of stderr and stdout, for failure messages.
+     * {@code timedOut} is true when run-timeout killed it. {@code outputTail} is the redacted end of stderr and stdout, for failure messages.
      */
     public record RunResult(
             int exit,
             String sessionId,
             UsageSnapshot lastUsage,
             boolean pausedForUsage,
+            boolean timedOut,
             Path resultFile,
             Path streamLog,
             String outputTail) {}
@@ -113,13 +114,15 @@ public class ClaudeCliRunner {
         return sandbox instanceof SetprivSandbox;
     }
 
-    /** The whole agent environment: nothing is inherited from Wisp. */
+    /** The whole agent environment: nothing is inherited from Wisp. {@code resultFile} null leaves out WISP_RESULT. */
     Map<String, String> agentEnv(String account, String claudeToken, Path resultFile) {
         Map<String, String> env = new LinkedHashMap<>();
         env.put("PATH", AGENT_PATH);
         env.put("HOME", props.paths().agentHomes().resolve(account).toString());
         env.put("CLAUDE_CODE_OAUTH_TOKEN", claudeToken);
-        env.put("WISP_RESULT", resultFile.toString());
+        if (resultFile != null) {
+            env.put("WISP_RESULT", resultFile.toString());
+        }
         env.put("DISABLE_AUTOUPDATER", "1");
         return env;
     }
@@ -159,9 +162,7 @@ public class ClaudeCliRunner {
                 shareWithAgent(resultDir);
             }
             String token = accounts.claudeToken(req.account());
-            List<String> secrets = new ArrayList<>(accounts.namedSecretValues().values());
-            secrets.add(token);
-            Redactor redactor = new Redactor(secrets);
+            Redactor redactor = redactorFor(req.account());
             ProcessBuilder pb = sandbox.wrap(command(props.agent().claudeBinary()), workDir,
                     agentEnv(req.account(), token, resultFile));
             Process p;
@@ -170,7 +171,7 @@ public class ClaudeCliRunner {
             } catch (IOException e) {
                 throw new UncheckedIOException("Could not start the Claude CLI: " + redactor.apply(e.getMessage()), e);
             }
-            RunResult result = supervise(p, req, onEvent, onTick, redactor, resultFile, streamLog);
+            RunResult result = superviseAgent(p, req, onEvent, onTick, redactor, resultFile, streamLog);
             returned = true;
             return result;
         } catch (IOException e) {
@@ -182,52 +183,127 @@ public class ClaudeCliRunner {
         }
     }
 
-    private RunResult supervise(Process p, AgentRequest req, Consumer<StreamEvent> onEvent, Runnable onTick,
+    /** The redacted outcome of {@link #exec}: {@code stdout} is capped at {@link #MAX_STDOUT_CHARS}. */
+    public record ExecResult(int exit, boolean timedOut, String stdout, String outputTail) {}
+
+    static final int MAX_STDOUT_CHARS = 1 << 20;
+
+    /** A redactor for the account's Claude token and every named secret. */
+    Redactor redactorFor(String account) {
+        List<String> secrets = new ArrayList<>(accounts.namedSecretValues().values());
+        secrets.add(accounts.claudeToken(account));
+        return new Redactor(secrets);
+    }
+
+    /**
+     * Runs {@code command} in {@code workDir} through the sandbox with the agent environment (no WISP_RESULT),
+     * {@code stdin} on its standard input and an optional {@code timeout}. Same process-group kill and sweep as
+     * {@link #run}: on timeout, or when {@code onTick} throws (e.g. cancellation), the group is killed. With
+     * {@code mergeStderr} the two streams are one, and {@code outputTail} is the last 4,000 chars of it.
+     */
+    public ExecResult exec(String account, Path workDir, List<String> command, String stdin, Duration timeout,
+            boolean mergeStderr, Runnable onTick) {
+        String token = accounts.claudeToken(account);
+        Redactor redactor = redactorFor(account);
+        ProcessBuilder pb = sandbox.wrap(command, workDir.toAbsolutePath().normalize(), agentEnv(account, token, null));
+        pb.redirectErrorStream(mergeStderr);
+        Process p;
+        try {
+            p = pb.start();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not start the command: " + redactor.apply(e.getMessage()), e);
+        }
+        State state = new State();
+        StringBuilder stdout = new StringBuilder();
+        Supervised s;
+        try {
+            s = supervise(p, stdin, state, redactor, line -> {
+                synchronized (stdout) {
+                    if (stdout.length() < MAX_STDOUT_CHARS) {
+                        stdout.append(line).append('\n');
+                    }
+                }
+            }, onTick, timeout, mergeStderr);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Supervising the command failed", e);
+        }
+        synchronized (stdout) {
+            return new ExecResult(p.exitValue(), s.timedOut(), stdout.toString(), s.tail());
+        }
+    }
+
+    private RunResult superviseAgent(Process p, AgentRequest req, Consumer<StreamEvent> onEvent, Runnable onTick,
             Redactor redactor, Path resultFile, Path streamLog) throws IOException {
         State state = new State();
-        Tail stdoutTail = new Tail(TAIL_CHARS / 2);
-        Tail stderrTail = new Tail(TAIL_CHARS / 2);
-        Writer logFile = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8);
+        Supervised s;
+        try (Writer logFile = Files.newBufferedWriter(streamLog, StandardCharsets.UTF_8)) {
+            s = supervise(p, req.prompt(), state, redactor, safe -> write(logFile, safe), onTick,
+                    props.agent().runTimeout(), false,
+                    raw -> handle(StreamJsonParser.parse(raw, clock.instant()), p, req, onEvent, state));
+        }
+        return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), s.timedOut(), resultFile,
+                streamLog, s.tail());
+    }
 
-        THREADS.submit(() -> writePrompt(p, req.prompt()));
+    private record Supervised(boolean timedOut, String tail) {}
+
+    private Supervised supervise(Process p, String stdin, State state, Redactor redactor, Consumer<String> onSafeLine,
+            Runnable onTick, Duration timeout, boolean merged) throws IOException {
+        return supervise(p, stdin, state, redactor, onSafeLine, onTick, timeout, merged, raw -> {});
+    }
+
+    /**
+     * Feeds stdin, drains both pipes, and waits. Each stdout line is redacted, then given to {@code onSafeLine}
+     * and the tail; {@code onRawLine} sees it unredacted (for parsing). Callback failures kill the process group
+     * and are rethrown after it is gone.
+     */
+    private Supervised supervise(Process p, String stdin, State state, Redactor redactor, Consumer<String> onSafeLine,
+            Runnable onTick, Duration timeout, boolean merged, Consumer<String> onRawLine) throws IOException {
+        Tail stdoutTail = new Tail(merged ? TAIL_CHARS : TAIL_CHARS / 2);
+        Tail stderrTail = new Tail(TAIL_CHARS / 2);
+        // Elapsed-time comparison: no absolute deadline, so nothing to overflow and "no timeout" is just null.
+        long startNanos = System.nanoTime();
+        boolean timedOut = false;
+
+        THREADS.submit(() -> writePrompt(p, stdin));
         Future<?> stderr = THREADS.submit(() -> drain(p.getErrorStream(), state, line -> stderrTail.append(redactor.apply(line))));
         Future<?> stdout = THREADS.submit(() -> drain(p.getInputStream(), state, line -> {
             String safe = redactor.apply(line);
-            write(logFile, safe);
+            onSafeLine.accept(safe);
             stdoutTail.append(safe);
-            handle(StreamJsonParser.parse(line, clock.instant()), p, req, onEvent, state);
+            onRawLine.accept(line);
         }));
 
-        try (logFile) {
-            try {
-                while (!p.waitFor(tick.toMillis(), TimeUnit.MILLISECONDS)) {
-                    if (state.failure.get() == null) {
-                        onTick.run();
-                    } else {
-                        // A drain or callback failed and stopped reading: don't leave the CLI blocked on a pipe.
-                        kill(p);
-                    }
+        try {
+            while (!p.waitFor(tick.toMillis(), TimeUnit.MILLISECONDS)) {
+                if (timeout != null && System.nanoTime() - startNanos > timeout.toNanos()) {
+                    timedOut = true;
+                    kill(p);
+                } else if (state.failure.get() == null) {
+                    onTick.run();
+                } else {
+                    // A drain or callback failed and stopped reading: don't leave the CLI blocked on a pipe.
+                    kill(p);
                 }
-            } catch (InterruptedException e) {
-                kill(p);
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while waiting for the Claude CLI", e);
-            } catch (RuntimeException e) {
-                kill(p);
-                throw e;
-            } finally {
-                awaitExit(p);
-                sweep(p);
             }
-            finishDraining(p, state, stdout, stderr);
+        } catch (InterruptedException e) {
+            kill(p);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for the command", e);
+        } catch (RuntimeException e) {
+            kill(p);
+            throw e;
+        } finally {
+            awaitExit(p);
+            sweep(p);
         }
+        finishDraining(p, state, stdout, stderr);
         RuntimeException failure = state.failure.get();
         if (failure != null) {
             throw failure;
         }
-        String tail = "stderr: " + stderrTail.text() + "\nstdout: " + stdoutTail.text();
-        return new RunResult(p.exitValue(), state.sessionId, state.lastUsage, state.paused.get(), resultFile,
-                streamLog, tail);
+        String tail = merged ? stdoutTail.text() : "stderr: " + stderrTail.text() + "\nstdout: " + stdoutTail.text();
+        return new Supervised(timedOut, tail);
     }
 
     private void handle(StreamEvent ev, Process p, AgentRequest req, Consumer<StreamEvent> onEvent, State state) {

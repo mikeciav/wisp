@@ -23,6 +23,10 @@ final class AgentTestSupport {
     final Path worktree;
 
     AgentTestSupport(Path tmp, String fake) throws IOException {
+        this(tmp, fake, null);
+    }
+
+    AgentTestSupport(Path tmp, String fake, Duration runTimeout) throws IOException {
         Files.writeString(tmp.resolve("gh"), GITHUB_TOKEN + "\n");
         Files.writeString(tmp.resolve("claude"), CLAUDE_TOKEN + "\n");
         AccountProperties account = new AccountProperties(tmp.resolve("gh"), tmp.resolve("claude"), "topic",
@@ -30,7 +34,7 @@ final class AgentTestSupport {
         Path script = fake.startsWith("/") ? Path.of(fake) : Path.of("src/test/resources/fake-claude", fake);
         String binary = script.toAbsolutePath().toString();
         props = new WispProperties(null, Map.of("mike", account),
-                new WispProperties.Agent(2, null, null, 0.9, true, "none", binary), null, null,
+                new WispProperties.Agent(2, runTimeout, null, 0.9, true, "none", binary), null, null,
                 new WispProperties.Paths(tmp.resolve("repos"), tmp.resolve("work"), tmp.resolve("homes")));
         accounts = new AccountRegistry(props);
         worktree = tmp.resolve("work/acme/app/7");
