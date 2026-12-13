@@ -1,6 +1,7 @@
 package dev.mikeciav.wisp.agent;
 
 import dev.mikeciav.wisp.model.Blocker;
+import dev.mikeciav.wisp.model.ClosedBlocker;
 import dev.mikeciav.wisp.model.IssueComment;
 import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
@@ -27,7 +28,7 @@ public final class PromptBuilder {
     private static final String TEMPLATE = load();
     /** A {@code <} that would open or close one of the tags that fence GitHub text, with or without spaces. */
     private static final Pattern FENCE_TAG = Pattern.compile(
-            "<(?=\\s*/?\\s*(?:issue-title|issue-body|comment|previous-run-summary)(?=[\\s/>]))",
+            "<(?=\\s*/?\\s*(?:issue-title|issue-body|comment|blocker|previous-run-summary)(?=[\\s/>]))",
             Pattern.CASE_INSENSITIVE);
 
     private PromptBuilder() {}
@@ -39,8 +40,8 @@ public final class PromptBuilder {
                 "title", untrusted(nullToEmpty(ctx.title()).strip()),
                 "body", isBlank(ctx.body()) ? "(The issue has no description.)" : untrusted(ctx.body().strip()),
                 "comments", comments(ctx),
-                "blockerNotes", blockerNotes(ctx),
-                "resumeSection", resumeSection(ctx));
+                "resumeSection", resumeSection(ctx),
+                "blockerSection", blockerSection(ctx));
         // One pass, so placeholder-like text inside the issue or comments is never substituted.
         Matcher m = PLACEHOLDER.matcher(TEMPLATE);
         return m.replaceAll(r -> {
@@ -67,13 +68,30 @@ public final class PromptBuilder {
                 + untrusted(nullToEmpty(c.body()).strip()) + "\n</comment>";
     }
 
-    private static String blockerNotes(IssueContext ctx) {
-        if (ctx.notPlannedBlockers().isEmpty()) {
+    private static String blockerSection(IssueContext ctx) {
+        if (ctx.closedBlockers().isEmpty()) {
             return "";
         }
-        return ctx.notPlannedBlockers().stream()
-                .map(b -> "Note: " + shortRef(ctx.issue(), b) + " was closed as not planned, so its work never landed.")
-                .collect(Collectors.joining("\n")) + "\n\n";
+        return "## Issues this one was waiting on\n\n"
+                + ctx.closedBlockers().stream()
+                        .map(cb -> blockerBlock(ctx.issue(), cb))
+                        .collect(Collectors.joining("\n\n")) + "\n\n";
+    }
+
+    private static String blockerBlock(IssueRef issue, ClosedBlocker cb) {
+        Blocker b = cb.blocker();
+        String ref = shortRef(issue, b);
+        String state = "completed".equals(b.stateReason()) ? "completed"
+                : "not_planned".equals(b.stateReason()) ? "not planned" : "closed";
+        String body = isBlank(b.body()) ? "(The issue has no description.)" : untrusted(b.body().strip());
+        String block = "<blocker ref=\"" + attribute(ref) + "\" state=\"" + state + "\">\n"
+                + "<issue-title>" + untrusted(nullToEmpty(b.title()).strip()) + "</issue-title>\n"
+                + "<issue-body>" + body + "</issue-body>\n"
+                + cb.trustedComments().stream().map(c -> comment(c) + "\n").collect(Collectors.joining())
+                + "</blocker>";
+        return "not planned".equals(state)
+                ? block + "\nNote: " + ref + " was closed as not planned, so its work never landed."
+                : block;
     }
 
     /** {@code #N} for a blocker in the same repo, {@code owner/repo#N} for one elsewhere. */

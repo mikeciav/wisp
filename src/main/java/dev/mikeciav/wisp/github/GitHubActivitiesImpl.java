@@ -8,6 +8,7 @@ import dev.mikeciav.wisp.github.GitHubGateway.Issue;
 import dev.mikeciav.wisp.github.GitHubGateway.ProjectItem;
 import dev.mikeciav.wisp.github.GitHubGateway.PullRequest;
 import dev.mikeciav.wisp.model.Blocker;
+import dev.mikeciav.wisp.model.ClosedBlocker;
 import dev.mikeciav.wisp.model.Candidate;
 import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueComment;
@@ -67,6 +68,11 @@ public class GitHubActivitiesImpl implements GitHubActivities {
 
     /** GitHub caps comment and PR bodies at 65,536 characters; this leaves headroom. */
     static final int MAX_BODY_CHARS = 60_000;
+    /** Caps on blocker text, so the issue context stays far below Temporal's payload limit. */
+    static final int MAX_BLOCKERS = 10;
+    static final int MAX_BLOCKER_COMMENTS = 10;
+    static final int MAX_BLOCKER_BODY = 10_000;
+    static final int MAX_BLOCKER_COMMENT = 5_000;
     static final String TRUNCATED_NOTICE = "\n\n(truncated)";
 
     static final Duration WRITE_ACCESS_TTL = Duration.ofHours(24);
@@ -208,8 +214,10 @@ public class GitHubActivitiesImpl implements GitHubActivities {
             for (IssueRef blocker : blockers) {
                 String key = refText(blocker);
                 if (alreadyPosted.add(key)) {
+                    String shown = blocker.repoFullName().equalsIgnoreCase(issue.repoFullName())
+                            ? "#" + blocker.number() : key;
                     post(token, issue, new Marker(MarkerType.WAITING_ON, Map.of("blocker", key)),
-                            "Waiting on " + key + ". Work on this issue starts once it is closed.");
+                            "Waiting on " + shown + ". Work on this issue starts once it is closed.");
                 }
             }
         });
@@ -337,11 +345,40 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                     .filter(cm -> cm.authorLogin() != null
                             && hasWriteAccess(token, issue.repoFullName(), cm.authorLogin()))
                     .toList();
-            List<Blocker> notPlanned = gh.blockedBy(token, issue).stream()
-                    .filter(b -> !b.open() && "not_planned".equals(b.stateReason()))
+            List<ClosedBlocker> closed = gh.blockedBy(token, issue).stream()
+                    .filter(b -> !b.open())
+                    .limit(MAX_BLOCKERS)
+                    .map(b -> new ClosedBlocker(boundedBlocker(b), trustedBlockerComments(token, b)))
                     .toList();
-            return new IssueContext(issue, current.title(), current.body(), trusted, notPlanned, pauseSummary);
+            return new IssueContext(issue, current.title(), current.body(), trusted, closed, pauseSummary);
         });
+    }
+
+    private static Blocker boundedBlocker(Blocker b) {
+        String body = b.body() == null ? null : fit(b.body(), MAX_BLOCKER_BODY);
+        return new Blocker(b.issue(), b.open(), b.stateReason(), b.title(), body);
+    }
+
+    /**
+     * A blocker in a repo the account cannot read still shows up, just without comments. A rate-limited 403 is
+     * not that, so it propagates and Temporal retries.
+     */
+    private List<IssueComment> trustedBlockerComments(String token, Blocker blocker) {
+        String repo = blocker.issue().repoFullName();
+        try {
+            List<IssueComment> trusted = gh.listComments(token, blocker.issue()).stream()
+                    .filter(cm -> cm.authorLogin() != null && hasWriteAccess(token, repo, cm.authorLogin()))
+                    .toList();
+            return trusted.subList(Math.max(0, trusted.size() - MAX_BLOCKER_COMMENTS), trusted.size()).stream()
+                    .map(cm -> new IssueComment(cm.id(), cm.authorLogin(),
+                            cm.body() == null ? null : fit(cm.body(), MAX_BLOCKER_COMMENT), cm.createdAt()))
+                    .toList();
+        } catch (GitHubException e) {
+            if ((e.status() == 403 || e.status() == 404) && !retryable(e)) {
+                return List.of();
+            }
+            throw e;
+        }
     }
 
     // ---- writes with agent text ----

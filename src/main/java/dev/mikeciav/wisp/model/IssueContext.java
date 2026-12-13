@@ -8,11 +8,11 @@ public record IssueContext(
         String title,
         String body,
         List<IssueComment> trustedComments,
-        List<Blocker> notPlannedBlockers,
+        List<ClosedBlocker> closedBlockers,
         String pauseSummary) {
 
     public IssueContext {
         trustedComments = trustedComments == null ? List.of() : List.copyOf(trustedComments);
-        notPlannedBlockers = notPlannedBlockers == null ? List.of() : List.copyOf(notPlannedBlockers);
+        closedBlockers = closedBlockers == null ? List.of() : List.copyOf(closedBlockers);
     }
 }

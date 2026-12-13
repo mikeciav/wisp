@@ -116,9 +116,15 @@ public class HttpGitHubGateway implements GitHubGateway {
             JsonNode reason = b.path("state_reason");
             result.add(new Blocker(ref(repo, b.path("number").asInt()),
                     "open".equals(b.path("state").asText()),
-                    reason.isNull() || reason.isMissingNode() ? null : reason.asText()));
+                    reason.isNull() || reason.isMissingNode() ? null : reason.asText(),
+                    textOrNull(b.path("title")),
+                    textOrNull(b.path("body"))));
         }
         return result;
+    }
+
+    private static String textOrNull(JsonNode node) {
+        return node.isNull() || node.isMissingNode() ? null : node.asText();
     }
 
     @Override

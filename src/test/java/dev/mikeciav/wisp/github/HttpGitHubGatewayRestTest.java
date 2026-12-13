@@ -167,8 +167,20 @@ class HttpGitHubGatewayRestTest {
                         + "{\"number\":5,\"state\":\"open\",\"state_reason\":null,"
                         + "\"repository_url\":\"https://api.github.com/repos/o/r\"}]");
         assertThat(gh.blockedBy(T, ISSUE)).containsExactly(
-                new Blocker(new IssueRef("o", "other", 4), false, "not_planned"),
-                new Blocker(new IssueRef("o", "r", 5), true, null));
+                new Blocker(new IssueRef("o", "other", 4), false, "not_planned", null, null),
+                new Blocker(new IssueRef("o", "r", 5), true, null, null, null));
+    }
+
+    @Test
+    void blockedByReadsTitleAndBody() {
+        stub.queue("GET", "/repos/o/r/issues/7/dependencies/blocked_by", 200,
+                "[{\"number\":3,\"state\":\"closed\",\"state_reason\":\"completed\",\"title\":\"Pick a format\","
+                        + "\"body\":\"Use ISO.\",\"repository_url\":\"https://api.github.com/repos/o/r\"},"
+                        + "{\"number\":4,\"state\":\"open\",\"title\":\"No body\",\"body\":null,"
+                        + "\"repository_url\":\"https://api.github.com/repos/o/r\"}]");
+        assertThat(gh.blockedBy(T, ISSUE)).containsExactly(
+                new Blocker(new IssueRef("o", "r", 3), false, "completed", "Pick a format", "Use ISO."),
+                new Blocker(new IssueRef("o", "r", 4), true, null, "No body", null));
     }
 
     @Test
