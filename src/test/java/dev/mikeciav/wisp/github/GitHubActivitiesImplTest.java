@@ -9,6 +9,7 @@ import dev.mikeciav.wisp.config.ProjectProperties;
 import dev.mikeciav.wisp.config.WispProperties;
 import dev.mikeciav.wisp.github.GitHubActivities.PublishedPr;
 import dev.mikeciav.wisp.model.Blocker;
+import dev.mikeciav.wisp.model.ClosedBlocker;
 import dev.mikeciav.wisp.model.Candidate;
 import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueComment;
@@ -343,6 +344,33 @@ class GitHubActivitiesImplTest {
         assertThat(ctx.closedBlockers().getFirst().trustedComments()).extracting(IssueComment::body)
                 .containsExactly("The format is ISO.");
         assertThat(ctx.closedBlockers().get(1).trustedComments()).isEmpty();
+    }
+
+    @Test
+    void loadIssueContextBoundsBlockerText() {
+        gh.issue(ISSUE, true);
+        gh.writers.add("acme/app mike");
+        List<Blocker> blockers = new ArrayList<>();
+        for (int n = 1; n <= 11; n++) {
+            blockers.add(new Blocker(new IssueRef("acme", "app", 100 + n), false, "completed", "T" + n,
+                    n == 1 ? "x".repeat(20_000) : "B"));
+        }
+        gh.blockers.put(ISSUE, blockers);
+        IssueRef first = new IssueRef("acme", "app", 101);
+        for (int i = 1; i <= 12; i++) {
+            gh.comment(first, "mike", i == 12 ? "y".repeat(8_000) : "c" + i);
+        }
+
+        IssueContext ctx = activities.loadIssueContext(ISSUE, ACCOUNT, null);
+
+        assertThat(ctx.closedBlockers()).hasSize(10);
+        assertThat(ctx.closedBlockers().getLast().blocker().issue().number()).isEqualTo(110);
+        ClosedBlocker one = ctx.closedBlockers().getFirst();
+        assertThat(one.blocker().body()).hasSize(10_000).endsWith("(truncated)");
+        assertThat(one.trustedComments()).hasSize(10);
+        assertThat(one.trustedComments().getFirst().body()).isEqualTo("c3");
+        assertThat(one.trustedComments().get(8).body()).isEqualTo("c11");
+        assertThat(one.trustedComments().getLast().body()).hasSize(5_000).endsWith("(truncated)");
     }
 
     @Test

@@ -702,7 +702,8 @@ A live test showed the gap: an issue said "use the format decided in #3", #3 was
 - `Blocker` becomes `record Blocker(IssueRef issue, boolean open, String stateReason, String title, String body)`. `blockedBy` fills `title` and `body` from the `blocked_by` payload (null when absent).
 - New `record ClosedBlocker(Blocker blocker, List<IssueComment> trustedComments)`.
 - `IssueContext.notPlannedBlockers` is replaced by `List<ClosedBlocker> closedBlockers`: every closed blocker, whatever its state reason, in the order `blockedBy` returns them.
-- `loadIssueContext` lists each closed blocker's comments and keeps a comment iff its author has write access to **the blocker's** repo (same cache as today). If listing a blocker's comments fails with a `GitHubException` whose status is 403 or 404 (a blocker in a repo the account can't read), the blocker is still included, with no comments. Any other failure propagates as today.
+- `loadIssueContext` lists each closed blocker's comments and keeps a comment iff its author has write access to **the blocker's** repo (same cache as today). If listing a blocker's comments fails with a `GitHubException` whose status is 403 or 404 (a blocker in a repo the account can't read), the blocker is still included, with no comments; a rate-limited 403 propagates so it is retried. Any other failure propagates as today.
+  - Caps, so the payload stays small: at most 10 closed blockers (the first 10 in `blockedBy` order); per blocker the 10 most recent trusted comments, kept in chronological order; each blocker body cut to 10,000 characters and each blocker comment to 5,000, ending in `(truncated)`. The main issue's body and comments are not capped.
 - `PromptBuilder`: when there are closed blockers, a section `## Issues this one was waiting on` comes after the comments and the resume section, with one block per blocker:
 
   ```

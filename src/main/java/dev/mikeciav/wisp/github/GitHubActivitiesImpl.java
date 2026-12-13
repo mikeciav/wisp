@@ -68,6 +68,11 @@ public class GitHubActivitiesImpl implements GitHubActivities {
 
     /** GitHub caps comment and PR bodies at 65,536 characters; this leaves headroom. */
     static final int MAX_BODY_CHARS = 60_000;
+    /** Caps on blocker text, so the issue context stays far below Temporal's payload limit. */
+    static final int MAX_BLOCKERS = 10;
+    static final int MAX_BLOCKER_COMMENTS = 10;
+    static final int MAX_BLOCKER_BODY = 10_000;
+    static final int MAX_BLOCKER_COMMENT = 5_000;
     static final String TRUNCATED_NOTICE = "\n\n(truncated)";
 
     static final Duration WRITE_ACCESS_TTL = Duration.ofHours(24);
@@ -342,10 +347,16 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                     .toList();
             List<ClosedBlocker> closed = gh.blockedBy(token, issue).stream()
                     .filter(b -> !b.open())
-                    .map(b -> new ClosedBlocker(b, trustedBlockerComments(token, b)))
+                    .limit(MAX_BLOCKERS)
+                    .map(b -> new ClosedBlocker(boundedBlocker(b), trustedBlockerComments(token, b)))
                     .toList();
             return new IssueContext(issue, current.title(), current.body(), trusted, closed, pauseSummary);
         });
+    }
+
+    private static Blocker boundedBlocker(Blocker b) {
+        String body = b.body() == null ? null : fit(b.body(), MAX_BLOCKER_BODY);
+        return new Blocker(b.issue(), b.open(), b.stateReason(), b.title(), body);
     }
 
     /**
@@ -355,8 +366,12 @@ public class GitHubActivitiesImpl implements GitHubActivities {
     private List<IssueComment> trustedBlockerComments(String token, Blocker blocker) {
         String repo = blocker.issue().repoFullName();
         try {
-            return gh.listComments(token, blocker.issue()).stream()
+            List<IssueComment> trusted = gh.listComments(token, blocker.issue()).stream()
                     .filter(cm -> cm.authorLogin() != null && hasWriteAccess(token, repo, cm.authorLogin()))
+                    .toList();
+            return trusted.subList(Math.max(0, trusted.size() - MAX_BLOCKER_COMMENTS), trusted.size()).stream()
+                    .map(cm -> new IssueComment(cm.id(), cm.authorLogin(),
+                            cm.body() == null ? null : fit(cm.body(), MAX_BLOCKER_COMMENT), cm.createdAt()))
                     .toList();
         } catch (GitHubException e) {
             if ((e.status() == 403 || e.status() == 404) && !retryable(e)) {

@@ -211,7 +211,7 @@ The prompt includes:
 
 - the issue title and body
 - every comment on the issue **from someone with write access**, so a retry sees the whole conversation, including earlier hand-backs and human replies. Comments from anyone else are dropped, which extends the "taking orders from strangers" anti-goal to issues. The issue body is always included, even when a stranger wrote it, since whoever applied the trigger has endorsed it.
-- each closed blocker's title, body and comments (comments only from people with write access to the blocker's repository), with a note on any closed as "not planned". A blocker in a repository the account cannot read is listed without comments.
+- each closed blocker's title, body and comments. Like the main issue, a blocker's title and body come from its author, who may not be a collaborator. Comments are kept only from people with write access to the blocker's repository. Wisp includes at most 10 closed blockers, the 10 most recent comments on each, with bodies cut to 10,000 characters and comments to 5,000. Any blocker closed as "not planned" gets a note. A blocker in a repository the account cannot read is listed without comments.
 - when continuing after a pause, the "where I left off" comment, plus a note that the branch already holds work in progress
 - an instruction not to commit, push or call GitHub, since Wisp does all of that
 - the result contract below
