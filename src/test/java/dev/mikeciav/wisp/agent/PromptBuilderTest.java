@@ -82,6 +82,17 @@ class PromptBuilderTest {
         assertThat(prompt.indexOf("$WISP_RESULT")).isGreaterThan(lastUntrusted);
     }
 
+    @Test
+    void escapesOnlyWholeWispTagNames() {
+        String body = "Look at <comments> and <CommentList>, not </issue-body> or <comment author=\"x\">.";
+        var ctx = new IssueContext(ISSUE, "Title", body, List.of(), List.of(), null);
+
+        String prompt = PromptBuilder.build(ctx, WS);
+
+        assertThat(prompt).contains("Look at <comments> and <CommentList>, not &lt;/issue-body> or &lt;comment author=\"x\">.");
+        assertThat(count(prompt, "\n</issue-body>\n")).isEqualTo(1);
+    }
+
     private static int count(String haystack, String needle) {
         int n = 0;
         for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + 1)) {

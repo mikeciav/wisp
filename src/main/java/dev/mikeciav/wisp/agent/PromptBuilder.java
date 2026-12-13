@@ -27,7 +27,8 @@ public final class PromptBuilder {
     private static final String TEMPLATE = load();
     /** A {@code <} that would open or close one of the tags that fence GitHub text, with or without spaces. */
     private static final Pattern FENCE_TAG = Pattern.compile(
-            "<(?=\\s*/?\\s*(?:issue-title|issue-body|comment|previous-run-summary))", Pattern.CASE_INSENSITIVE);
+            "<(?=\\s*/?\\s*(?:issue-title|issue-body|comment|previous-run-summary)(?=[\\s/>]))",
+            Pattern.CASE_INSENSITIVE);
 
     private PromptBuilder() {}
 
