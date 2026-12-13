@@ -17,7 +17,7 @@ The goals:
 - **Two triggers, one workflow.** A card moved to "Ready for Claude" on Mike's user-owned Project, or an issue labelled `claude:auto`, both start the same per-issue workflow.
 - **One issue = one PR.** The agent starts cold with only the issue (body and comments) and the repo.
 - **Respect dependencies.** An issue only starts once every native "blocked by" issue is closed.
-- **Graceful hand-back.** When the agent can't finish, it explains on the issue and gives the issue back to a human. No PR, no leftover branch.
+- **Graceful hand-back.** When the agent can't finish, it explains on the issue and gives the issue back to a human. If it made changes, they go up as a **draft PR** titled `[In Progress] <issue title>` that's linked to the issue, so a human can see the work so far (Mike changed this on 2026-12-12; it used to be "no PR, no leftover branch").
 - **Review loop.** Review comments, review summaries, conversation comments and CI failures get batched, fixed, pushed and answered until the PR is merged or closed.
 - **The agent takes no actions.** The agent only edits files and runs commands (build, tests) inside its workspace. Every action that leaves the workspace is a plain Java method that Temporal calls as an activity: committing, pushing, opening PRs, commenting, reacting, labelling and moving cards. Mike decided this.
 - **Live within the subscription.** Wisp watches the subscription's usage. At 90% it stops cleanly, pushes what it has, says where it left off, and picks the work back up on its own once the limit resets.
@@ -326,12 +326,12 @@ When a batch is ready, Wisp works through it in order:
 
 The loop ends when the PR is merged or closed:
 
-- **Merged:** the card moves to "Done", the worktree, local branch and **remote branch** are removed, and the workflow completes. Deleting the remote branch **(call)** keeps "no leftover branch" true, and it lets a later re-run push a fresh `wisp/issue-<n>` without a force-push.
+- **Merged:** the card moves to "Done", the worktree, local branch and **remote branch** are removed, and the workflow completes. Deleting the remote branch **(call)** keeps the repo tidy, and it lets a later re-run push a fresh `wisp/issue-<n>` without a force-push.
 - **Closed without merging:** the same cleanup happens, and the card moves to "Done" as the notes say. For a label trigger, the `claude:working` label is removed so the issue doesn't sit there looking busy **(call)**.
 
 ### When a review round fails
 
-Once a PR exists, the normal hand-back (no PR, no leftover branch) can't apply, so a failed review round **pauses** the loop instead. Mike decided this. Pausing covers every kind of failure:
+Once a PR is out of draft and in review, the normal hand-back (a new comment plus a draft) doesn't fit, so a failed review round **pauses** the loop instead. Note that the review loop only watches PRs that are ready for review. A hand-back draft waits for a human to re-trigger the issue. Mike decided this. Pausing covers every kind of failure:
 
 - the agent reports `blocked` on a request;
 - the secret scan stops a push or reply;
@@ -361,9 +361,17 @@ A hand-back has four parts:
 - Wisp comments on the issue with what the agent tried and what's in its way, not just why it stopped **(call)**.
 - Wisp sends an ntfy notification to the account's topic, since GitHub won't notify you about a comment posted under your own name.
 - For a label trigger, `claude:working` is swapped for `claude:needs-human`. For a Project trigger, the card moves to "Needs human".
-- Nothing is pushed, so there's no PR and no leftover branch. The worktree is removed.
+- **If the agent made changes,** Wisp commits them, scans them, pushes `wisp/issue-<n>` and opens a **draft PR** titled `[In Progress] <issue title>`. The body is the hand-back text plus `Closes #<n>`, which links the PR in the issue's Development sidebar. The hand-back comment links the draft. If the agent made no changes, there's only the comment, since GitHub won't open a PR with no diff.
+- The worktree is removed either way.
 
-To retry, a human replies on the issue, then re-adds `claude:auto` or moves the card back to "Ready for Claude". The next poll starts a **fresh** `IssueWorkflow` run under the same ID **(call)**. Temporal allows reusing an ID once the previous run has closed. The new run reads the whole comment thread, including the hand-back and the reply.
+Why a draft? It can't be merged by accident and doesn't ask anyone for a review, and `[In Progress]` tells everyone at a glance that the work isn't done.
+
+To retry, a human replies on the issue, then re-adds `claude:auto` or moves the card back to "Ready for Claude". The next poll starts a **fresh** `IssueWorkflow` run under the same ID **(call)**. Temporal allows reusing an ID once the previous run has closed. The new run reads the whole comment thread, including the hand-back and the reply. If a draft PR exists, the run continues on its branch, so the agent starts from the work so far:
+
+- **It finishes:** Wisp pushes to the same branch, replaces the title with the agent's PR title, updates the body, and marks the draft **ready for review**. It's the same PR, not a new one.
+- **It gets stuck again:** Wisp pushes what's new, updates the draft's body, and posts a new hand-back comment.
+
+Marking a draft ready is the one GitHub call that has no REST endpoint, so it uses a single GraphQL mutation (`markPullRequestReadyForReview`). See the What's left to the builder section.
 
 **The retry cap is 3 hand-backs per issue (call).** Each hand-back comment carries a hidden marker, so the poller can count them straight from the issue. On a fourth trigger, Wisp posts one "hand-back limit reached" comment and returns the issue to needs-human without running the agent.
 
@@ -466,7 +474,7 @@ These are known unknowns. None of them blocks starting milestone 1:
 The builder decides these:
 
 - The Gradle vs Maven build, and the exact project layout inside the one module.
-- How the REST client is structured internally. The API choice itself is decided: **GitHub REST only, no GraphQL** (Mike's call, 2026-12-12), using the JDK's `HttpClient`. Projects v2 uses the `/users/{owner}/projectsV2/...` REST endpoints.
+- How the REST client is structured internally. The API choice itself is decided: **GitHub REST only** (Mike's call, 2026-12-12), using the JDK's `HttpClient`. Projects v2 uses the `/users/{owner}/projectsV2/...` REST endpoints. **The one exception** is marking a draft PR ready for review, which only exists as the GraphQL mutation `markPullRequestReadyForReview` (Mike OK'd it on 2026-12-12). It lives in a single gateway method and nothing else uses GraphQL.
 - Exact retry and backoff policies for GitHub activities.
 - How the prompt templates are worded and stored.
 - The Compose file details, and how the `temporal` CLI is installed in its container.
