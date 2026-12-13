@@ -1,0 +1,124 @@
+package dev.mikeciav.wisp.workflow;
+
+import dev.mikeciav.wisp.agent.AgentActivities;
+import dev.mikeciav.wisp.agent.AgentActivitiesImpl;
+import dev.mikeciav.wisp.agent.UsageActivities;
+import dev.mikeciav.wisp.git.GitActivities;
+import dev.mikeciav.wisp.github.GitHubActivities;
+import dev.mikeciav.wisp.github.GitHubActivitiesImpl;
+import dev.mikeciav.wisp.notify.NotifyActivities;
+import dev.mikeciav.wisp.safety.SecretLeak;
+import io.temporal.activity.ActivityOptions;
+import io.temporal.common.RetryOptions;
+import io.temporal.workflow.Workflow;
+import java.time.Duration;
+
+/**
+ * Activity options for each interface, and stub factories that must be called from workflow code.
+ *
+ * <p>The agent and setup activities enforce their own run timeout and then spend up to about 50 seconds killing
+ * and sweeping the process group. Temporal's start-to-close timeout is set {@link #AGENT_MARGIN} later, so the
+ * activity's own {@code AgentTimedOut}/{@code SetupFailed} reason reaches the workflow instead of a bare
+ * Temporal timeout.
+ */
+public final class ActivityStubs {
+
+    /** Workflows, GitHub, git, usage and notify activities. */
+    public static final String WORKFLOW_QUEUE = "wisp";
+    /** Agent activities only, so the worker's concurrency cap limits agent runs and nothing else. */
+    public static final String AGENT_QUEUE = "wisp-agent";
+
+    static final Duration AGENT_MARGIN = Duration.ofMinutes(5);
+    /** The summary activity gives Claude 5 minutes; this leaves the same margin on top. */
+    static final Duration SUMMARY_TIMEOUT = Duration.ofMinutes(10);
+
+    private ActivityStubs() {}
+
+    static ActivityOptions gitHubOptions() {
+        return ActivityOptions.newBuilder()
+                .setStartToCloseTimeout(Duration.ofMinutes(1))
+                .setRetryOptions(retry(5, SecretLeak.TYPE, GitHubActivitiesImpl.GITHUB_REJECTED,
+                        GitHubActivitiesImpl.INVALID_REPO_CONFIG))
+                .build();
+    }
+
+    static ActivityOptions shortOptions() {
+        return ActivityOptions.newBuilder()
+                .setStartToCloseTimeout(Duration.ofMinutes(1))
+                .setRetryOptions(retry(5, SecretLeak.TYPE))
+                .build();
+    }
+
+    static ActivityOptions gitOptions() {
+        return ActivityOptions.newBuilder()
+                .setStartToCloseTimeout(Duration.ofMinutes(10))
+                .setRetryOptions(retry(3, SecretLeak.TYPE))
+                .build();
+    }
+
+    /**
+     * {@code runTimeout} MUST equal {@code wisp.agent.run-timeout}: the activity enforces that property itself,
+     * and whoever builds the workflow input fills it from the same property.
+     */
+    static ActivityOptions runAgentOptions(Duration runTimeout, Duration heartbeatTimeout) {
+        return ActivityOptions.newBuilder()
+                .setTaskQueue(AGENT_QUEUE)
+                .setStartToCloseTimeout(runTimeout.plus(AGENT_MARGIN))
+                .setHeartbeatTimeout(heartbeatTimeout)
+                .setRetryOptions(retry(2, AgentActivitiesImpl.AGENT_TIMED_OUT, SecretLeak.TYPE))
+                .build();
+    }
+
+    /** Same rule as {@link #runAgentOptions}: {@code runTimeout} MUST equal {@code wisp.agent.run-timeout}. */
+    static ActivityOptions runSetupOptions(Duration runTimeout, Duration heartbeatTimeout) {
+        return ActivityOptions.newBuilder()
+                .setTaskQueue(AGENT_QUEUE)
+                .setStartToCloseTimeout(runTimeout.plus(AGENT_MARGIN))
+                .setHeartbeatTimeout(heartbeatTimeout)
+                .setRetryOptions(retry(1))
+                .build();
+    }
+
+    static ActivityOptions summarizeOptions() {
+        return ActivityOptions.newBuilder()
+                .setTaskQueue(AGENT_QUEUE)
+                .setStartToCloseTimeout(SUMMARY_TIMEOUT)
+                .setRetryOptions(retry(1))
+                .build();
+    }
+
+    public static GitHubActivities gitHub() {
+        return Workflow.newActivityStub(GitHubActivities.class, gitHubOptions());
+    }
+
+    public static GitActivities git() {
+        return Workflow.newActivityStub(GitActivities.class, gitOptions());
+    }
+
+    public static UsageActivities usage() {
+        return Workflow.newActivityStub(UsageActivities.class, shortOptions());
+    }
+
+    public static NotifyActivities notifier() {
+        return Workflow.newActivityStub(NotifyActivities.class, shortOptions());
+    }
+
+    public static AgentActivities runAgent(Duration runTimeout, Duration heartbeatTimeout) {
+        return Workflow.newActivityStub(AgentActivities.class, runAgentOptions(runTimeout, heartbeatTimeout));
+    }
+
+    public static AgentActivities runSetup(Duration runTimeout, Duration heartbeatTimeout) {
+        return Workflow.newActivityStub(AgentActivities.class, runSetupOptions(runTimeout, heartbeatTimeout));
+    }
+
+    public static AgentActivities summarize() {
+        return Workflow.newActivityStub(AgentActivities.class, summarizeOptions());
+    }
+
+    private static RetryOptions retry(int maxAttempts, String... nonRetryable) {
+        return RetryOptions.newBuilder()
+                .setMaximumAttempts(maxAttempts)
+                .setDoNotRetry(nonRetryable)
+                .build();
+    }
+}
