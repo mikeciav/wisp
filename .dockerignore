@@ -4,3 +4,4 @@ target/
 .idea/
 *.env
 docs/
+.wisp-local/

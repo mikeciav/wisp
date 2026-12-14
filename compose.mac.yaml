@@ -1,0 +1,14 @@
+# Mac only: keeps the runtime folders in Docker volumes, because macOS bind mounts do not keep Linux file owners.
+# Use it as: docker compose -f compose.yaml -f compose.mac.yaml up -d --build
+services:
+  wisp:
+    volumes:
+      - repos:/srv/wisp/repos
+      - work:/srv/wisp/work
+      - runs:/srv/wisp/runs
+      - agent-homes:/srv/wisp/agent-homes
+volumes:
+  repos:
+  work:
+  runs:
+  agent-homes:

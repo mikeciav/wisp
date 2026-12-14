@@ -1,0 +1,17 @@
+# Copy to config/application.yml for the Compose stack. This one points a single account at the sandbox repo.
+wisp:
+  poll-interval: 2m
+  accounts:
+    mike:
+      github-token-file: /run/secrets/mike_github_pat     # compose mounts ${WISP_ROOT}/credentials here
+      claude-token-file: /run/secrets/mike_claude_token
+      ntfy-topic: wisp-mike
+      repos:
+        - mikeciav/wisp-sandbox
+      project:
+        owner: mikeciav
+        number: 2                                         # the test board
+  agent:
+    max-concurrent: 1
+  self-check:
+    enabled: true

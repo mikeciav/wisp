@@ -9,7 +9,7 @@ RUN ./mvnw -B -q package -DskipTests
 
 FROM eclipse-temurin:25-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git util-linux curl ca-certificates \
+    && apt-get install -y --no-install-recommends git util-linux procps tini curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 # Pinned Claude Code binary, downloaded directly (not via install.sh) and checked against hard-coded hashes.
 # The hashes are the checksums from https://downloads.claude.ai/claude-code-releases/2.1.341/manifest.json.
@@ -33,4 +33,5 @@ RUN useradd --create-home --shell /usr/sbin/nologin agent
 COPY --from=build /build/target/wisp-*.jar /app/wisp.jar
 COPY deploy/entrypoint.sh /app/entrypoint.sh
 # Wisp runs as root (it needs setpriv); the agent runs as the unprivileged user "agent".
-ENTRYPOINT ["/app/entrypoint.sh"]
+# tini runs as PID 1 in plain Docker; -s makes it a subreaper, so orphans still get reaped when it is not PID 1 (Fly).
+ENTRYPOINT ["/usr/bin/tini","-s","--","/app/entrypoint.sh"]

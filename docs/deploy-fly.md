@@ -2,6 +2,8 @@
 
 This runbook puts Wisp on Fly.io before the NUC exists, so you can test it live early: the image builds and runs, Wisp reaches both GitHub and Temporal from a real network, and it polls and works issues end to end. It's a test deployment, not the final home. Wisp logs a few `self-check` lines on startup, creates the `wisp-poll` schedule, and starts its workers. During testing the `fly` profile points it only at `mikeciav/wisp-sandbox` and Project 2, so it never acts on its own repo.
 
+To run Wisp on your own machine instead, see [running.md](running.md).
+
 Note that the Temporal dev server has no authentication. It is reachable only over your own Fly private network, which is acceptable for this test deployment, but it needs real auth before anything shared runs against it.
 
 The setup is two Fly apps in the `iad` region:

@@ -465,7 +465,7 @@ The work comes in four milestones:
 
 These are known unknowns. None of them blocks starting milestone 1:
 
-- **How often `rate_limit_event` fires.** Is it once per model response, or only when usage changes? Either way the design works, but a long tool call between events could carry a run a little past 90%. The 10% headroom absorbs that. The first milestone-1 runs should log every event to find out.
+- **How often `rate_limit_event` fires.** Is it once per model response, or only when usage changes? Either way the design works, but a long tool call between events could carry a run a little past 90%. The 10% headroom absorbs that. The first milestone-1 runs should log every event to find out. A live run on 2026-12-13 emitted one `rate_limit_event` right after session start, before the first tool result, with the five_hour and seven_day utilization and reset times in `unifiedWindows`. How often it fires during a long run is still unmeasured.
 - **Reactions on review summaries.** Do they work? Handled-tracking no longer depends on them, so the only question is whether the 👀/👍 signal shows up there. If it doesn't, Wisp replies with a short comment instead.
 - **The `stacey` account's org token policy.** Does the org allow fine-grained tokens? If not, that account uses a classic PAT with `repo` scope.
 - **Railway's token scoping.** Can a token really be limited to the dev environment?

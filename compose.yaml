@@ -1,0 +1,49 @@
+# WISP_ROOT is where Wisp keeps its state: /srv/wisp on the NUC, $PWD/.wisp-local on a Mac.
+services:
+  temporal:
+    build: deploy/fly-temporal
+    # Same flags as the Fly image, but bound to IPv4 because a default Docker bridge has no IPv6.
+    entrypoint:
+      - temporal
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+      - --db-filename
+      - /data/temporal.db
+      - --ui-port
+      - "8233"
+      - --search-attribute
+      - WispRepo=Keyword
+      - --search-attribute
+      - WispIssue=Int
+      - --search-attribute
+      - WispPhase=Keyword
+    ports:
+      - "127.0.0.1:8233:8233"
+    volumes:
+      - ${WISP_ROOT:-/srv/wisp}/temporal:/data
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  wisp:
+    build: .
+    working_dir: /app
+    depends_on:
+      temporal:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      SPRING_TEMPORAL_CONNECTION_TARGET: temporal:7233
+    volumes:
+      - ${WISP_ROOT:-/srv/wisp}/repos:/srv/wisp/repos
+      - ${WISP_ROOT:-/srv/wisp}/work:/srv/wisp/work
+      - ${WISP_ROOT:-/srv/wisp}/runs:/srv/wisp/runs
+      - ${WISP_ROOT:-/srv/wisp}/agent-homes:/srv/wisp/agent-homes
+      - ${WISP_ROOT:-/srv/wisp}/credentials:/run/secrets:ro
+      - ./config/application.yml:/app/config/application.yml:ro

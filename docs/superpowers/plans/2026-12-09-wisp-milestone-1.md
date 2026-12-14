@@ -781,40 +781,47 @@ The poller and the worker wiring come before pause so Wisp can be tested live on
 
 ### Task 18: Image, Compose and end-to-end check
 
+Most of the image already exists from Task 6a and runs on Fly. This task makes it right for plain Docker, adds the Compose stack for the NUC, and writes the runbook. The end-to-end check runs where it can today: the GitHub-side checks already passed live on Fly, the pause check runs on Fly, and the Compose stack runs on a Mac with Docker Desktop. The few NUC-only checks go in the runbook for when the NUC is set up.
+
 **Files:**
-- Create: `Dockerfile`, `compose.yaml`, `temporal/Dockerfile` (the Temporal CLI image), `docs/running.md`
+- Modify: `Dockerfile`, `deploy/fly-temporal/Dockerfile` (only if Compose needs it), `docs/deploy-fly.md` (only to link the new runbook)
+- Create: `compose.yaml`, `config/application-compose-example.yml` (or extend `config/application-example.yml`), `docs/running.md`
 
 **Interfaces:**
-- Consumes: the built jar (`./mvnw package`)
-- Produces: `docker compose up -d` on the NUC runs `temporal` and `wisp`. The `ntfy` service is added by Task 20.
+- Consumes: the existing `Dockerfile`, `deploy/entrypoint.sh`, `deploy/fly-temporal/Dockerfile` and `config/application-example.yml`.
+- Produces: `docker compose up -d` runs `temporal` and `wisp`. The `ntfy` service is added by Task 20.
 
-- [ ] **Step 1: Write `Dockerfile`.** Use a multi-stage build: a Maven/JDK 25 build stage (`eclipse-temurin:25-jdk` running `./mvnw -B package -DskipTests`), then `eclipse-temurin:25-jre`. Install `git`, `util-linux` (for `setpriv`) and `curl`.
-  - Install the Claude CLI with the native installer pinned to **2.1.341**, then copy the binary to `/usr/local/bin/claude`. That way `agent` can run it. (This replaces the spec's "Node + claude".)
-  - Create the user and group `agent` with no login shell. Wisp runs as root.
-  - Set `ENV wisp.agent.sandbox=setpriv`.
-  - The container needs an init that reaps orphans (`tini` as entrypoint or compose `init: true`), and must ship `setsid` and `kill` (`util-linux`, `procps`) for the runner's process-group kill (Task 9).
-- [ ] **Step 2: Write `temporal/Dockerfile` and `compose.yaml`.**
-  - **`temporal`:** installs the Temporal CLI and runs `temporal server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db --search-attribute WispRepo=Keyword --search-attribute WispIssue=Int --search-attribute WispPhase=Keyword`. Volume `/srv/wisp/temporal:/data`. UI port `8233`.
-  - **`wisp`:** depends on `temporal`. Mounts:
-    - `/srv/wisp/repos`, `/srv/wisp/work` and `/srv/wisp/agent-homes`
-    - `/srv/wisp/credentials:/run/secrets:ro`
-    - `./config/application.yml:/app/config/application.yml:ro`
+- [ ] **Step 1: Image fixes.**
+  - apt-install `procps` and `tini` in the runtime stage. The runner kills the agent's process group with `kill`, and `setsid` comes from `util-linux`, which is already installed.
+  - Run Wisp under `tini` (`ENTRYPOINT ["/usr/bin/tini","--","/app/entrypoint.sh"]`), so orphaned processes get reaped in plain Docker as well as on Fly.
+  - Keep the pinned and hash-checked Claude CLI, the `agent` user, `DISABLE_AUTOUPDATER=1` and the secret-stripping entrypoint as they are.
+- [ ] **Step 2: Write `compose.yaml`.**
+  - **`temporal`** builds `deploy/fly-temporal` and binds `0.0.0.0` instead of `::`, because a default Docker bridge has no IPv6. It keeps the same `start-dev` flags and search attributes, `--db-filename /data/temporal.db` on a volume (`${WISP_ROOT:-/srv/wisp}/temporal:/data`), and the UI on port `8233`. It has a healthcheck.
+  - **`wisp`** builds `.`, depends on `temporal` being healthy, uses `restart: unless-stopped`, and sets `SPRING_TEMPORAL_CONNECTION_TARGET=temporal:7233`. Its mounts:
+    - `${WISP_ROOT:-/srv/wisp}/{repos,work,runs,agent-homes}` at the paths `application.yml` expects;
+    - `${WISP_ROOT:-/srv/wisp}/credentials:/run/secrets:ro`;
+    - `./config/application.yml:/app/config/application.yml:ro`, which Spring loads from `./config/` next to the jar (set `working_dir: /app`).
+  - `WISP_ROOT` lets the same file run on a Mac (`WISP_ROOT=$PWD/.wisp-local`) and on the NUC (the default).
+  - No `ANTHROPIC_API_KEY`, and no secret values in the file or in env vars.
+- [ ] **Step 3: Write `docs/running.md`** with the write-like-mike skill. It covers:
+  - the token files: a classic PAT with `repo` and `project` (no `workflow`), and `claude setup-token` per person;
+  - `chmod 600` on the credential files;
+  - the `WISP_ROOT` folders, with `agent-homes/<account>` owned by the image's `agent` uid;
+  - `config/application.yml`;
+  - `docker compose up -d`, the logs to check, and the Temporal UI on 8233;
+  - re-triggering after a pause or hand-back;
+  - the NUC-only checks: the bind folders on the NUC's disk, surviving a reboot (`restart` policy, Temporal's DB), and one sandbox issue run end to end.
+- [ ] **Step 4: Verify the image.** Run `docker build -t wisp .`. Expected: the build succeeds. Run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`. Then confirm `tini`, `kill` and `setsid` are present.
+- [ ] **Step 5: Verify the Compose stack on a Mac.** This is a manual run with Docker Desktop. Use `WISP_ROOT=$PWD/.wisp-local` (git-ignored), the sandbox repo, real token files, and a config whose project is the test board. Both services start. The self-check logs pass, and the `wisp-poll` schedule shows in the UI. One labelled sandbox issue goes to a PR, the `agent` user can write its home, and the process-group sweep runs. Fly must be stopped or pointed elsewhere for the run, so two Wisps don't claim the same issue.
+- [ ] **Step 6: Verify pause on Fly.** Set `WISP_AGENT_USAGEPAUSEAT=0.05` for one test round. Check each of these:
+  - a sandbox run pauses;
+  - the WIP branch is pushed;
+  - the PAUSED comment and `claude:paused` appear;
+  - the Temporal UI shows `WispPhase=paused`;
+  - cancelling the workflow posts the cancel hand-back and clears `claude:paused`.
 
-    No `ANTHROPIC_API_KEY` anywhere.
-- [ ] **Step 3: Write `docs/running.md`** with the write-like-mike skill. It covers six things:
-  - creating the token files (classic PAT for the `mike` account, fine-grained for the `stacey` account's org if allowed, no `workflow` scope; `claude setup-token` per person);
-  - `chmod 600` on the credentials;
-  - the `/srv/wisp` dirs (`agent-homes/<account>` owned by `agent`);
-  - `docker compose up -d`;
-  - how to re-trigger after a pause or hand-back.
-- [ ] **Step 4: Verify locally.** Run `docker build -t wisp .`. Expected: the build succeeds. Then run `docker run --rm --entrypoint claude wisp --version`. Expected: `2.1.341 (Claude Code)`.
-- [ ] **Step 5: Verify end to end on the NUC.** This is a manual run, against a sandbox repo with a `.wisp.yml` (`setup: true`) on the test Project. Check each of these:
-  - (a) Move a small issue ("add a line to README") to Ready for Claude. Within about 4 minutes the card goes to In progress, then a PR appears and the card goes to In review, with an ntfy push.
-  - (b) An impossible issue gives a hand-back comment with `wisp:handback attempt=1`, Needs human, and a push.
-  - (c) An issue blocked by an open issue gets exactly one "Waiting on" comment across 3 polls.
-  - (d) Set `usage-pause-at: 0.05`. The run pauses, the WIP branch is pushed, the paused comment appears, and the workflow shows as sleeping in the Temporal UI with `WispPhase=paused`.
-  - (e) Run with `--follow` logging of every `rate_limit_event` and note how often it fires. That answers the spec's open question - record the result in the spec.
-- [ ] **Step 6: Commit** with `feat: container image, compose stack and runbook`.
+  Count the `rate_limit_event` lines in that run's stream log and record the answer to the spec's open question. Then restore the setting and clean up.
+- [ ] **Step 7: Commit** with `feat: container image, compose stack and runbook`.
 
 ---
 
@@ -827,7 +834,7 @@ Not part of M1's critical path, and it stays on the pile. It only matters while 
 - **Wisp answers the question, not the GitHub Action,** so the GitHub tokens stay out of repo secrets. `PollWorkflow` runs per schedule tick and then completes, so it can't hold a query. Instead, have `poll()` return a small summary (candidate count found), and decide idle from Temporal alone:
   - `temporal workflow count --query 'WorkflowType="IssueWorkflow" AND ExecutionStatus="Running"'` is `0`, and
   - the latest completed `PollWorkflow` run (newer than 10 minutes) reported `0` candidates.
-- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly scale count 0` on both apps only when idle. A 07:00 run scales both back to 1 (Temporal first).
+- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly machine stop` on both apps only when idle. A 07:00 run starts both again with `fly machine start` (Temporal first). Scaling to 0 is not an option: it destroys the machines, and a machine `fly scale count 1` recreates comes up without the `[[files]]` token mounts.
 - **Needs:** a Fly token that can SSH into and scale both apps (today's deploy token covers only `wisp-ap`).
 - **Accepted trade-off:** an issue labeled after shutdown waits until the morning start. Waking on a label would need webhooks, which v1 doesn't use.
 
