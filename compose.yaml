@@ -31,6 +31,25 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  ntfy:
+    image: binwiederhier/ntfy:v2.39.0@sha256:0d9454429e6ae94723076da75068319e9ad6a9a0d1a4cf73004ba9f21a48e16d
+    command:
+      - serve
+    environment:
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+      NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
+    ports:
+      - "8090:80"
+    volumes:
+      - ${WISP_ROOT:-/srv/wisp}/ntfy:/var/cache/ntfy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
   wisp:
     build: .
     working_dir: /app

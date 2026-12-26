@@ -3,6 +3,8 @@ package dev.mikeciav.wisp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.mikeciav.wisp.config.GuardEnv;
+import dev.mikeciav.wisp.notify.NotifyActivities;
+import dev.mikeciav.wisp.notify.NotifyActivitiesImpl;
 import dev.mikeciav.wisp.ops.RuntimeDirectories;
 import dev.mikeciav.wisp.temporal.ScheduleBootstrap;
 import dev.mikeciav.wisp.temporal.TemporalWorkers;
@@ -16,8 +18,8 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
-@SpringBootTest(properties = {"spring.temporal.connection.target=local", "wisp.agent.sandbox=none",
-        "wisp.workers.enabled=false"})
+@SpringBootTest(properties = {"spring.config.location=optional:classpath:/application.yml",
+        "spring.temporal.connection.target=local", "wisp.agent.sandbox=none", "wisp.workers.enabled=false"})
 @Import(WispApplicationTest.EmptyGuardEnv.class)
 class WispApplicationTest {
 
@@ -39,5 +41,8 @@ class WispApplicationTest {
         assertThat(context.getBeansOfType(ScheduleBootstrap.class)).isEmpty();
         assertThat(context.getBeansOfType(RuntimeDirectories.class)).isEmpty();
         assertThat(context.getBeansOfType(WorkerFactory.class)).isEmpty();
+        assertThat(context.getBeansOfType(NotifyActivities.class).values())
+                .singleElement()
+                .isInstanceOf(NotifyActivitiesImpl.class);
     }
 }

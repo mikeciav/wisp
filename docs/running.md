@@ -1,6 +1,6 @@
 # Running Wisp with Docker Compose
 
-This is how to run Wisp on a machine you own, such as the NUC or a Mac with Docker Desktop. `compose.yaml` starts two services: `temporal`, a dev-mode Temporal server that keeps its database on disk, and `wisp`, which polls GitHub and runs Claude Code on the issues it finds. For the Fly.io test deployment, see [deploy-fly.md](deploy-fly.md) instead.
+This is how to run Wisp on a machine you own, such as the NUC or a Mac with Docker Desktop. `compose.yaml` starts three services: `temporal`, a dev-mode Temporal server that keeps its database on disk; `ntfy`, a self-hosted push-notification server; and `wisp`, which polls GitHub and runs Claude Code on the issues it finds. For the Fly.io test deployment, see [deploy-fly.md](deploy-fly.md) instead.
 
 Everything Wisp keeps lives under one folder, `WISP_ROOT`. It defaults to `/srv/wisp`, which is what the NUC uses. On a Mac, point it at a git-ignored folder inside the repo:
 
@@ -33,10 +33,10 @@ Note that `read -s` keeps the token out of your terminal and your shell history,
 
 ## 2. Creating the folders
 
-Wisp needs four folders next to `credentials`, plus one for Temporal's database:
+Wisp needs four folders next to `credentials`, plus one each for Temporal's database and ntfy's message cache:
 
 ```bash
-mkdir -p "${WISP_ROOT:-/srv/wisp}"/{repos,work,runs,agent-homes,temporal}
+mkdir -p "${WISP_ROOT:-/srv/wisp}"/{repos,work,runs,agent-homes,temporal,ntfy}
 ```
 
 You don't need to chown anything. At startup Wisp sets the permissions on `repos`, `work` and `runs`, and creates `agent-homes/<account>` for each account in the config, owned by the image's `agent` user (uid 1001) with mode `0700`. That's the only place the agent can write. If you do chown a home by hand, Wisp changes it back on the next start.
@@ -55,7 +55,7 @@ The example has one account, `mike`, pointed at `mikeciav/wisp-sandbox` and Proj
 
 ## 4. Starting it
 
-Build and start both services:
+Build and start all three services:
 
 ```bash
 docker compose up -d --build
@@ -81,18 +81,33 @@ Open the Temporal UI at `http://localhost:8233`. A `poll-...` workflow should ap
 ssh -L 8233:localhost:8233 you@nuc    # replace with your user and the NUC's hostname
 ```
 
-## 5. After a pause or a hand-back
+## 5. Subscribing to notifications
+
+Wisp posts notifications to the `ntfy` service (`http://ntfy` inside Compose) on each account's configured `ntfy-topic` (for example `wisp-mike` or `wisp-stacey`) when a PR opens, an issue is handed back, or a run pauses and resumes on a usage limit. An account with a blank `ntfy-topic` (or a blank `wisp.ntfy.base-url`) skips notifications.
+
+`compose.yaml` publishes `ntfy` on port `8090` so phones on the home network (or over Tailscale) can reach it:
+
+1. Install the **ntfy** app on Android (or open `http://<nuc-host>:8090` in a browser for desktop notifications).
+2. Tap **+**, check **Use another server**, enter `http://<nuc-host>:8090` (or the NUC's Tailscale address when away from home), and enter your account's topic name (e.g. `wisp-mike`).
+3. Verify delivery from the NUC:
+   ```bash
+   curl -d "hello from wisp" http://localhost:8090/wisp-mike
+   ```
+
+The message cache lives in `${WISP_ROOT}/ntfy/cache.db`, so notifications sent while a phone is briefly offline still arrive when it reconnects. Keep port `8090` on the home network or Tailscale only — do not expose it to the public internet without enabling ntfy authentication.
+
+## 6. After a pause or a hand-back
 
 When a run hits the usage limit, Wisp pushes the work-in-progress branch, posts a PAUSED comment and adds the `claude:paused` label. With `auto-resume: true` it picks the issue up again once the window resets. With `false`, or after a hand-back (the issue ends up as `claude:needs-human`, or "Needs human" on the board), a human has to re-trigger it.
 
 To re-trigger, read the comment first, since it says what got in the way. Then put the issue back the way it started: move it to "Ready for Claude" on the board, or re-add `claude:auto` for a label-driven repo, and take off `claude:needs-human` and `claude:paused`. The next poll, within two minutes, starts a new run.
 
-## 6. Checks that only the NUC can do
+## 7. Checks that only the NUC can do
 
 The Mac run covers everything except the machine itself. Once the NUC is set up, check these three:
 
 1. **The folders are on the NUC's disk.** `df "$WISP_ROOT"` should show a local device, and `ls -ld agent-homes/mike` should show the `agent` uid with `drwx------`.
-2. **It survives a reboot.** Reboot the NUC, wait for Docker to come back, and run `docker compose ps`. Both services should be up without you running anything, because of `restart: unless-stopped`, and the `wisp-poll` schedule and any earlier workflows should still be in the Temporal UI, since the database is `${WISP_ROOT}/temporal/temporal.db`.
+2. **It survives a reboot.** Reboot the NUC, wait for Docker to come back, and run `docker compose ps`. All three services should be up without you running anything, because of `restart: unless-stopped`, and the `wisp-poll` schedule and any earlier workflows should still be in the Temporal UI, since the database is `${WISP_ROOT}/temporal/temporal.db`.
 3. **One sandbox issue runs end to end.** Label an issue in the sandbox repo, then watch it go to a pull request. If that works, the NUC is ready.
 
 Important note: don't run two Wisps against the same repo and Project at once, for example the Fly deployment and a Mac. Both would claim the same issue. Stop the Fly machine before you start the other one:

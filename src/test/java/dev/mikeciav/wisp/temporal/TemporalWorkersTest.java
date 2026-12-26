@@ -8,7 +8,7 @@ import dev.mikeciav.wisp.agent.UsageActivitiesImpl;
 import dev.mikeciav.wisp.config.WispProperties;
 import dev.mikeciav.wisp.git.GitActivitiesImpl;
 import dev.mikeciav.wisp.github.GitHubActivitiesImpl;
-import dev.mikeciav.wisp.notify.LogNotifyActivities;
+import dev.mikeciav.wisp.notify.NotifyActivitiesImpl;
 import dev.mikeciav.wisp.workflow.PollActivitiesImpl;
 import io.temporal.testing.TestWorkflowEnvironment;
 import java.util.Map;
@@ -27,7 +27,7 @@ class TemporalWorkersTest {
                 new WispProperties.Agent(2, null, null, 0.9, true, "none", "claude"), null, null, null);
         try (TestWorkflowEnvironment env = TestWorkflowEnvironment.newInstance()) {
             TemporalWorkers workers = new TemporalWorkers(env.getWorkflowClient(), props,
-                    mock(GitHubActivitiesImpl.class), mock(GitActivitiesImpl.class), new LogNotifyActivities(),
+                    mock(GitHubActivitiesImpl.class), mock(GitActivitiesImpl.class), mock(NotifyActivitiesImpl.class),
                     mock(UsageActivitiesImpl.class), mock(PollActivitiesImpl.class), mock(AgentActivitiesImpl.class));
             workers.start();
             workers.stop();

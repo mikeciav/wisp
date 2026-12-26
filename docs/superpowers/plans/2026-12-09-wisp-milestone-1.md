@@ -68,7 +68,7 @@ src/main/java/dev/mikeciav/wisp/
              SetprivSandbox.java, NoSandbox.java, ClaudeCliRunner.java, PromptBuilder.java,
              AgentActivities.java, AgentActivitiesImpl.java,
              UsageActivities.java, UsageActivitiesImpl.java
-  notify/    NotifyActivities.java, LogNotifyActivities.java (NtfyClient.java, NotifyActivitiesImpl.java in deferred Task 20)
+  notify/    NotifyActivities.java, NotifyActivitiesImpl.java, NtfyClient.java
   workflow/  IssueWorkflow.java, IssueWorkflowImpl.java, PollWorkflow.java,
              PollWorkflowImpl.java, PollActivities.java, PollActivitiesImpl.java,
              ActivityStubs.java, SearchAttrs.java
@@ -214,7 +214,7 @@ src/test/… mirrors main; src/test/resources/fake-claude/*.sh, stream/*.jsonl
 
 **Files:**
 - Create: `github/GitHubGateway.java`, `github/HttpGitHubGateway.java`
-- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Task 6 and the deferred notifications task (Task 20) reuse it.)
+- Test: `github/HttpGitHubGatewayRestTest.java`, `support/StubHttpServer.java` (a test helper built on `com.sun.net.httpserver.HttpServer`: queue canned responses by path, record requests. Task 6 and Task 19 reuse it.)
 
 **Interfaces:**
 - Produces: `interface GitHubGateway`. Every method takes the token as its first parameter, so one gateway serves both accounts:
@@ -585,7 +585,7 @@ This task supports the draft-PR hand-back. The GitHub activities are Task 12.
 
 **Interfaces:**
 - Consumes: every activity interface from Tasks 7-12, `IssueWorkflowInput`, `IssueResult`
-- Creates: `notify/NotifyActivities.java` (`@ActivityInterface` with `void notify(String account, String title, String message, String clickUrl)`) and `notify/LogNotifyActivities.java`, an implementation that only logs the title and link at INFO. Push notifications are deferred to Task 20, which swaps in the ntfy implementation without touching the workflows.
+- Creates: `notify/NotifyActivities.java` (`@ActivityInterface` with `void notify(String account, String title, String message, String clickUrl)`) and `notify/LogNotifyActivities.java` (later replaced by `NotifyActivitiesImpl` in Task 19).
 - Produces:
   - `@WorkflowInterface IssueWorkflow` with `@WorkflowMethod IssueResult run(IssueWorkflowInput input)`
   - `SearchAttrs`: `WispRepo` (Keyword), `WispIssue` (Int) and `WispPhase` (Keyword), with the phases `claiming`, `preparing`, `running`, `pausing`, `paused`, `in-review`, `handed-back` and `unclaimed`
@@ -789,7 +789,7 @@ Most of the image already exists from Task 6a and runs on Fly. This task makes i
 
 **Interfaces:**
 - Consumes: the existing `Dockerfile`, `deploy/entrypoint.sh`, `deploy/fly-temporal/Dockerfile` and `config/application-example.yml`.
-- Produces: `docker compose up -d` runs `temporal` and `wisp`. The `ntfy` service is added by Task 20.
+- Produces: `docker compose up -d` runs `temporal` and `wisp`. The `ntfy` service is added by Task 19.
 
 - [ ] **Step 1: Image fixes.**
   - apt-install `procps` and `tini` in the runtime stage. The runner kills the agent's process group with `kill`, and `setsid` comes from `util-linux`, which is already installed.
@@ -825,36 +825,38 @@ Most of the image already exists from Task 6a and runs on Fly. This task makes i
 
 ---
 
-### Task 19 (optional, deferred): Overnight shutdown on Fly when idle
+### Task 19: Notifications (ntfy)
 
-Not part of M1's critical path, and it stays on the pile. It only matters while Wisp lives on Fly - the NUC has no hourly cost. Do it after Tasks 14 and 15, if at all.
+Replaces `LogNotifyActivities` with `NotifyActivitiesImpl` and `NtfyClient`, adds the self-hosted `ntfy` service to `compose.yaml` (`binwiederhier/ntfy serve`, cache directory under `${WISP_ROOT}/ntfy`, port `8090:80`), sets `wisp.ntfy.base-url: ""` on Fly (no ntfy container there), and documents subscribing to topics in `docs/running.md`.
+
+**Files:**
+- Create: `notify/NtfyClient.java`, `notify/NotifyActivitiesImpl.java` (`NotifyActivities` already exists)
+- Delete: `notify/LogNotifyActivities.java`
+- Modify: `agent/ClaudeCliRunner.java` (`Redactor` visibility), `temporal/TemporalWorkers.java`, `application-fly.yml`, `compose.yaml`, `docs/running.md`
+- Test: `notify/NtfyClientTest.java`, `temporal/TemporalWorkersTest.java`
+
+**Interfaces:**
+- Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
+
+- [ ] **Step 1:** Implement.
+- [ ] **Step 2: Write the tests** with `StubHttpServer`: `postsToAccountTopicWithHeaders`, `serverErrorIsSwallowed`, non-ASCII title encoding, token redaction, blank topic/base-url/headers, unreachable server.
+- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
+- [ ] **Step 4: Commit** with `feat: ntfy notifications`.
+
+---
+
+### Task 20 (optional, deferred): Overnight shutdown on Fly when idle
+
+Not part of M1's critical path, and skipped while Wisp runs on the NUC (which has no hourly cost).
 
 - **Goal:** stop `wisp-ap` and `wisp-ap-temporal` overnight to save money (about $2.50/mo), but never while there's work someone expects to run while they sleep.
 - **Idle means all three:** no open issue labeled `claude:auto` in any configured repo, no card in "Ready for Claude", and no running `IssueWorkflow` (including one sleeping on a usage-pause timer or waiting on review).
 - **Wisp answers the question, not the GitHub Action,** so the GitHub tokens stay out of repo secrets. `PollWorkflow` runs per schedule tick and then completes, so it can't hold a query. Instead, have `poll()` return a small summary (candidate count found), and decide idle from Temporal alone:
   - `temporal workflow count --query 'WorkflowType="IssueWorkflow" AND ExecutionStatus="Running"'` is `0`, and
   - the latest completed `PollWorkflow` run (newer than 10 minutes) reported `0` candidates.
-- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly machine stop` on both apps only when idle. A 07:00 run starts both again with `fly machine start` (Temporal first). Scaling to 0 is not an option: it destroys the machines, and a machine `fly scale count 1` recreates comes up without the `[[files]]` token mounts.
+- **The schedule:** a GitHub Actions workflow on cron, hourly from 23:00 to 05:00 local, runs the check through `fly ssh console -a wisp-ap-temporal -C "temporal ..."` and runs `fly machine stop` on both apps only when idle. A 07:00 run starts both again with `fly machine start` (Temporal first). Scaling to 0 is not an option: it destroys the machines, and a machine `fly scale count 1` creates afterwards comes up without the `[[files]]` token mounts.
 - **Needs:** a Fly token that can SSH into and scale both apps (today's deploy token covers only `wisp-ap`).
 - **Accepted trade-off:** an issue labeled after shutdown waits until the morning start. Waking on a label would need webhooks, which v1 doesn't use.
-
----
-
-### Task 20 (deferred): Notifications (ntfy)
-
-Deferred until the core flow works end to end. A finished implementation is parked on branch `m1/t13-notifications` (commit `f3bd9f8`, 244 tests passing at the time). It sends redacted, RFC 2047-safe titles, never fails a workflow, and skips accounts without a topic. To finish this task: rebase that branch, replace `LogNotifyActivities` with `NotifyActivitiesImpl` in the worker wiring, add the `ntfy` Compose service (`binwiederhier/ntfy serve`, a cache volume, port `8090:80`), and add subscribing to topics to `docs/running.md`.
-
-**Files:**
-- Create: `notify/NtfyClient.java`, `notify/NotifyActivitiesImpl.java` (`NotifyActivities` already exists from Task 13)
-- Test: `notify/NtfyClientTest.java`
-
-**Interfaces:**
-- Produces: `@ActivityInterface NotifyActivities` with `void notify(String account, String title, String message, String clickUrl)`. It sends a `POST {wisp.ntfy.base-url}/{account.ntfyTopic}` whose body is `message`, with headers `Title` and `Click`. A notification failure is logged and swallowed, so a down ntfy never fails a workflow.
-
-- [ ] **Step 1:** Implement.
-- [ ] **Step 2: Write the tests** with `StubHttpServer`: `postsToAccountTopicWithHeaders` and `serverErrorIsSwallowed`.
-- [ ] **Step 3:** Run `./mvnw test`. Expected: PASS.
-- [ ] **Step 4: Commit** with `feat: ntfy notifications`.
 
 ---
 
