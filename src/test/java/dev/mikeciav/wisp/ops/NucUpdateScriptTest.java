@@ -9,6 +9,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -99,10 +100,9 @@ class NucUpdateScriptTest {
     }
 
     @Test
-    void retriesAfterFailedBuild() throws Exception {
+    void retriesAfterFailedBuildIncludingFirstRunWithoutStateFile() throws Exception {
         Fixture f = new Fixture(tmp);
         String initialSha = f.headSha();
-        assertThat(f.run(Map.of()).exitCode()).isZero();
         String nextSha = f.pushNewOriginCommit("v2");
 
         Files.writeString(f.fakeState.resolve("fail-build"), "1");
@@ -121,13 +121,14 @@ class NucUpdateScriptTest {
     @Test
     void drainTimeoutAbortsWithoutRestartAndUnpausesSchedule() throws Exception {
         Fixture f = new Fixture(tmp);
+        String initialSha = f.headSha();
         f.pushNewOriginCommit("v2");
         Files.writeString(f.fakeState.resolve("workflow-plan"), "0:1\n0:1\n");
 
         Result r = f.run(Map.of("WISP_UPDATE_DRAIN_TIMEOUT", "0"));
         assertThat(r.exitCode()).isNotZero();
         assertThat(r.output()).contains("drain timed out");
-        assertThat(Files.exists(f.stateDir.resolve("deployed-sha"))).isFalse();
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(initialSha);
         assertThat(f.dockerCalls()).doesNotContain("compose up -d");
         assertThat(indexContaining(f.dockerCalls(), "--unpause"))
                 .isGreaterThan(indexContaining(f.dockerCalls(), "--pause"));
@@ -142,6 +143,65 @@ class NucUpdateScriptTest {
         Result r = f.run(Map.of());
         assertThat(r.exitCode()).isNotZero();
         assertThat(r.output()).contains("could not verify idle state");
+        assertThat(f.dockerCalls()).doesNotContain("compose up -d");
+        assertThat(indexContaining(f.dockerCalls(), "--unpause"))
+                .isGreaterThan(indexContaining(f.dockerCalls(), "--pause"));
+    }
+
+    @Test
+    void scheduleDescribeNonNotFoundFailsClosedAndNotFoundSkipsPause() throws Exception {
+        Fixture f = new Fixture(tmp);
+        String nextSha = f.pushNewOriginCommit("v2");
+
+        Files.writeString(f.fakeState.resolve("describe-error"), "connection refused");
+        Result err = f.run(Map.of());
+        assertThat(err.exitCode()).isNotZero();
+        assertThat(err.output()).contains("could not inspect schedule");
+        assertThat(f.dockerCalls()).doesNotContain("compose up -d");
+
+        Files.writeString(f.fakeState.resolve("describe-error"), "rpc error: code = NotFound desc = schedule not found");
+        Result notFound = f.run(Map.of());
+        assertThat(notFound.exitCode()).isZero();
+        assertThat(notFound.output()).contains("skipping pause");
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(nextSha);
+        assertThat(f.dockerCalls()).contains("compose up -d");
+    }
+
+    @Test
+    void unpauseRetriesWhenTemporalIsBrieflyUnavailableAfterUp() throws Exception {
+        Fixture f = new Fixture(tmp);
+        String nextSha = f.pushNewOriginCommit("v2");
+        Files.writeString(f.fakeState.resolve("fail-unpause-times"), "2");
+
+        Result r = f.run(Map.of("WISP_UPDATE_UNPAUSE_ATTEMPTS", "4", "WISP_UPDATE_UNPAUSE_RETRY_DELAY", "0"));
+        assertThat(r.exitCode()).isZero();
+        assertThat(r.output()).contains("unpaused schedule wisp-poll");
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(nextSha);
+        assertThat(f.dockerCalls().stream().filter(c -> c.contains("--unpause")).count()).isEqualTo(3);
+    }
+
+    @Test
+    void sigtermDuringDrainExitsImmediatelyAndUnpausesSchedule() throws Exception {
+        Fixture f = new Fixture(tmp);
+        f.pushNewOriginCommit("v2");
+        Files.writeString(f.fakeState.resolve("workflow-plan"), "0:1\n0:1\n0:1\n");
+
+        Process p = f.start(Map.of("WISP_UPDATE_POLL_INTERVAL", "30", "WISP_UPDATE_DRAIN_TIMEOUT", "60"));
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+            String line;
+            boolean enteredSleep = false;
+            while ((line = reader.readLine()) != null) {
+                if (line.contains("waiting 30s")) {
+                    enteredSleep = true;
+                    break;
+                }
+            }
+            assertThat(enteredSleep).isTrue();
+            new ProcessBuilder("kill", "-TERM", String.valueOf(p.pid())).start().waitFor();
+            String tail = reader.lines().collect(java.util.stream.Collectors.joining("\n"));
+            assertThat(p.waitFor(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(p.exitValue()).as("output tail:\n%s", tail).isEqualTo(143);
+        }
         assertThat(f.dockerCalls()).doesNotContain("compose up -d");
         assertThat(indexContaining(f.dockerCalls(), "--unpause"))
                 .isGreaterThan(indexContaining(f.dockerCalls(), "--pause"));
@@ -204,18 +264,51 @@ class NucUpdateScriptTest {
                         echo "wisp-cid"
                         exit 0
                     fi
-                    if [[ "$*" == *"schedule describe"* ]]; then
-                        paused="false"
-                        if [[ -f "$FAKE_STATE/schedule-paused" ]]; then
-                            paused="$(cat "$FAKE_STATE/schedule-paused")"
+                    if [[ "$*" == "compose exec -T temporal temporal "* ]]; then
+                        # Mirror Temporal CLI v1.10.2: --address belongs on subcommands, not root.
+                        if [[ "$*" == "compose exec -T temporal temporal --address "* ]]; then
+                            echo "Error: unknown flag: --address" >&2
+                            exit 1
                         fi
-                        printf '{"schedule":{"state":{"paused":%s}}}\\n' "$paused"
+                        if [[ "$*" != *" --address 127.0.0.1:7233" ]]; then
+                            echo "Error: missing --address 127.0.0.1:7233" >&2
+                            exit 1
+                        fi
+                    fi
+                    if [[ "$*" == *"schedule describe"* ]]; then
+                        if [[ -f "$FAKE_STATE/describe-error" ]]; then
+                            cat "$FAKE_STATE/describe-error" >&2
+                            exit 1
+                        fi
+                        if [[ -f "$FAKE_STATE/schedule-paused" && "$(cat "$FAKE_STATE/schedule-paused")" == "true" ]]; then
+                            printf '{"schedule":{"state":{"paused":true}}}\\n'
+                        else
+                            printf '{"schedule":{"state":{}}}\\n'
+                        fi
+                        exit 0
+                    fi
+                    if [[ "$*" == *"schedule toggle"* && "$*" == *"--unpause"* ]]; then
+                        if [[ -f "$FAKE_STATE/fail-unpause-times" ]]; then
+                            rem="$(cat "$FAKE_STATE/fail-unpause-times")"
+                            if (( rem > 0 )); then
+                                echo $(( rem - 1 )) > "$FAKE_STATE/fail-unpause-times"
+                                echo "connection refused" >&2
+                                exit 1
+                            fi
+                        fi
                         exit 0
                     fi
                     if [[ "$*" == *"workflow count"* ]]; then
                         if [[ -f "$FAKE_STATE/fail-workflow-count" ]]; then
                             exit 1
                         fi
+                        emit_count() {
+                            if [[ "$1" == "0" ]]; then
+                                printf '{}\\n'
+                            else
+                                printf '{"count":"%s"}\\n' "$1"
+                            fi
+                        }
                         if [[ "$*" == *"WispPhase"* ]]; then
                             line="0:0"
                             if [[ -s "$FAKE_STATE/workflow-plan" ]]; then
@@ -224,13 +317,13 @@ class NucUpdateScriptTest {
                                 mv "$FAKE_STATE/workflow-plan.next" "$FAKE_STATE/workflow-plan"
                             fi
                             echo "${line#*:}" > "$FAKE_STATE/pending-total"
-                            printf '{"count":"%s"}\\n' "${line%%:*}"
+                            emit_count "${line%%:*}"
                         else
                             total="0"
                             if [[ -f "$FAKE_STATE/pending-total" ]]; then
                                 total="$(cat "$FAKE_STATE/pending-total")"
                             fi
-                            printf '{"count":"%s"}\\n' "$total"
+                            emit_count "$total"
                         fi
                         exit 0
                     fi
@@ -271,16 +364,28 @@ class NucUpdateScriptTest {
         }
 
         Result run(Map<String, String> extraEnv) throws Exception {
+            Process p = start(extraEnv);
+            String out = new String(p.getInputStream().readAllBytes());
+            int rc = p.waitFor();
+            return new Result(rc, out);
+        }
+
+        Process start(Map<String, String> extraEnv) throws Exception {
             var env = new java.util.HashMap<String, String>();
             env.put("PATH", bin + ":" + System.getenv("PATH"));
             env.put("WISP_REPO", repo.toString());
             env.put("WISP_UPDATE_STATE_DIR", stateDir.toString());
             env.put("WISP_UPDATE_POLL_INTERVAL", "0");
             env.put("WISP_UPDATE_DRAIN_TIMEOUT", "10");
+            env.put("WISP_UPDATE_UNPAUSE_RETRY_DELAY", "0");
             env.put("FAKE_STATE", fakeState.toString());
             env.put("FAKE_DOCKER_LOG", dockerLog.toString());
             env.putAll(extraEnv);
-            return exec(repo, List.of("bash", SCRIPT.toString()), env);
+            ProcessBuilder pb = new ProcessBuilder("bash", SCRIPT.toString())
+                    .directory(repo.toFile())
+                    .redirectErrorStream(true);
+            pb.environment().putAll(env);
+            return pb.start();
         }
 
         List<String> dockerCalls() throws IOException {

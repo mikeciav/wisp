@@ -7,40 +7,65 @@ BRANCH="${WISP_UPDATE_BRANCH:-main}"
 SCHEDULE_ID="${WISP_SCHEDULE_ID:-wisp-poll}"
 POLL_INTERVAL="${WISP_UPDATE_POLL_INTERVAL:-15}"
 DRAIN_TIMEOUT="${WISP_UPDATE_DRAIN_TIMEOUT:-5400}"
+UNPAUSE_ATTEMPTS="${WISP_UPDATE_UNPAUSE_ATTEMPTS:-12}"
+UNPAUSE_RETRY_DELAY="${WISP_UPDATE_UNPAUSE_RETRY_DELAY:-5}"
 STATE_DIR="${WISP_UPDATE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/wisp}"
 LOCK_FILE="$STATE_DIR/update.lock"
 STATE_FILE="$STATE_DIR/deployed-sha"
 
 PAUSED_BY_US=0
+TEMP_ERR=""
+SLEEP_PID=""
 
 log() {
     printf '%s [wisp-update] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
 }
 
 temporal_cli() {
-    docker compose exec -T temporal temporal --address 127.0.0.1:7233 "$@"
+    docker compose exec -T temporal temporal "$@" --address 127.0.0.1:7233
 }
 
 cleanup() {
+    set +e
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=""
+    fi
+    if [[ -n "$TEMP_ERR" ]]; then
+        rm -f "$TEMP_ERR"
+    fi
     if [[ "$PAUSED_BY_US" -eq 1 ]]; then
-        if temporal_cli schedule toggle --schedule-id "$SCHEDULE_ID" --unpause --reason "wisp auto-update complete" >/dev/null 2>&1; then
-            log "unpaused schedule $SCHEDULE_ID"
-            PAUSED_BY_US=0
-        else
-            log "WARN: failed to unpause schedule $SCHEDULE_ID; unpause it manually in the Temporal UI"
-        fi
+        local attempt
+        for (( attempt = 1; attempt <= UNPAUSE_ATTEMPTS; attempt++ )); do
+            if temporal_cli schedule toggle --schedule-id "$SCHEDULE_ID" --unpause --reason "wisp auto-update complete" >/dev/null 2>&1; then
+                log "unpaused schedule $SCHEDULE_ID"
+                PAUSED_BY_US=0
+                return
+            fi
+            if (( attempt < UNPAUSE_ATTEMPTS )); then
+                sleep "$UNPAUSE_RETRY_DELAY"
+            fi
+        done
+        log "WARN: failed to unpause schedule $SCHEDULE_ID after $UNPAUSE_ATTEMPTS attempts; unpause it manually in the Temporal UI"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 parse_count() {
     python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-count = data.get("count")
-if count is None:
+if not isinstance(data, dict):
     sys.exit(1)
-print(int(count))
+if "count" not in data:
+    print(0)
+else:
+    count = data["count"]
+    if count is None or isinstance(count, bool):
+        sys.exit(1)
+    print(int(count))
 '
 }
 
@@ -48,6 +73,8 @@ parse_schedule_paused() {
     python3 -c '
 import json, sys
 data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    sys.exit(1)
 state = (data.get("schedule") or {}).get("state") or data.get("state") or {}
 print("true" if state.get("paused") else "false")
 '
@@ -153,6 +180,11 @@ main() {
         fi
         log "retrying previous incomplete deploy of ${remote_sha:0:7}"
     else
+        # Record pre-merge SHA if unset so a failed build or drain still retries on the next run.
+        if [[ -z "$deployed_sha" ]]; then
+            printf '%s\n' "$local_sha" > "$STATE_FILE"
+            deployed_sha="$local_sha"
+        fi
         log "update available: ${local_sha:0:7} -> ${remote_sha:0:7}"
         git merge --ff-only --quiet "origin/$BRANCH"
     fi
@@ -169,8 +201,10 @@ main() {
     fi
 
     if [[ "$temporal_rc" -eq 0 ]]; then
-        local desc_json
-        if desc_json="$(temporal_cli schedule describe --schedule-id "$SCHEDULE_ID" --output json 2>/dev/null)"; then
+        local desc_json="" desc_rc=0
+        TEMP_ERR="$(mktemp)"
+        desc_json="$(temporal_cli schedule describe --schedule-id "$SCHEDULE_ID" --output json 2>"$TEMP_ERR")" || desc_rc=$?
+        if [[ "$desc_rc" -eq 0 ]]; then
             local already_paused
             already_paused="$(printf '%s' "$desc_json" | parse_schedule_paused)"
             if [[ "$already_paused" != "true" ]]; then
@@ -180,9 +214,16 @@ main() {
             else
                 log "schedule $SCHEDULE_ID is already paused; will leave it paused"
             fi
-        else
+        elif grep -qiE 'not[[:space:]]*found|NotFound' "$TEMP_ERR"; then
             log "schedule $SCHEDULE_ID not found; skipping pause"
+        else
+            local err_msg
+            err_msg="$(tr '\n' ' ' < "$TEMP_ERR")"
+            log "ERROR: could not inspect schedule $SCHEDULE_ID ($err_msg); aborting update"
+            exit 1
         fi
+        rm -f "$TEMP_ERR"
+        TEMP_ERR=""
 
         local deadline=$(( $(date +%s) + DRAIN_TIMEOUT ))
         while true; do
@@ -199,7 +240,10 @@ main() {
                 exit 1
             fi
             log "active work in flight; waiting ${POLL_INTERVAL}s"
-            sleep "$POLL_INTERVAL"
+            sleep "$POLL_INTERVAL" &
+            SLEEP_PID=$!
+            wait "$SLEEP_PID"
+            SLEEP_PID=""
         done
     else
         log "temporal service is not running; checking for active agent processes"
