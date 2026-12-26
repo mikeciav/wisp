@@ -1,0 +1,7 @@
+[Unit]
+Description=Update Wisp from main when idle
+
+[Service]
+Type=oneshot
+ExecStart=%h/code/wisp/deploy/nuc-update.sh
+TimeoutStartSec=2h
