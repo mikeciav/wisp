@@ -6,6 +6,8 @@ wisp:
     max-concurrent: 1           # 1 GB holds the JVM and one claude process, not two
   self-check:
     enabled: true
+  ntfy:
+    base-url: ""                # Fly runs without an ntfy container
   accounts:
     mike:
       github-token-file: /run/secrets/mike_github_pat

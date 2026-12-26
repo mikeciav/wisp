@@ -5,7 +5,7 @@ import dev.mikeciav.wisp.agent.UsageActivitiesImpl;
 import dev.mikeciav.wisp.config.WispProperties;
 import dev.mikeciav.wisp.git.GitActivitiesImpl;
 import dev.mikeciav.wisp.github.GitHubActivitiesImpl;
-import dev.mikeciav.wisp.notify.LogNotifyActivities;
+import dev.mikeciav.wisp.notify.NotifyActivitiesImpl;
 import dev.mikeciav.wisp.workflow.ActivityStubs;
 import dev.mikeciav.wisp.workflow.IssueWorkflowImpl;
 import dev.mikeciav.wisp.workflow.PollActivitiesImpl;
@@ -42,7 +42,7 @@ public class TemporalWorkers {
     private final WorkerFactory factory;
 
     public TemporalWorkers(WorkflowClient client, WispProperties props,
-            GitHubActivitiesImpl github, GitActivitiesImpl git, LogNotifyActivities notify,
+            GitHubActivitiesImpl github, GitActivitiesImpl git, NotifyActivitiesImpl notify,
             UsageActivitiesImpl usage, PollActivitiesImpl poll, AgentActivitiesImpl agent) {
         factory = WorkerFactory.newInstance(client);
 
