@@ -59,13 +59,18 @@ class NtfyClientTest {
     }
 
     @Test
-    void nonAsciiTitleIsEncoded() throws Exception {
+    void nonAsciiTitleAndClickAreEncoded() throws Exception {
         try (var stub = new StubHttpServer()) {
             stub.queue("POST", "/wisp-mike", 200, "{}");
-            activities(stub.baseUrl(), "wisp-mike").notify("mike", "Café\r\nX-Evil: 1", "m", null);
-            String expected = "=?UTF-8?B?"
+            activities(stub.baseUrl(), "wisp-mike")
+                    .notify("mike", "Café\r\n\u0085X-Evil: 1", "m", "https://example.test/café/日本語");
+            String expectedTitle = "=?UTF-8?B?"
                     + Base64.getEncoder().encodeToString("CaféX-Evil: 1".getBytes(StandardCharsets.UTF_8)) + "?=";
-            assertThat(stub.lastRequest().header("Title")).isEqualTo(expected);
+            String expectedClick = "=?UTF-8?B?"
+                    + Base64.getEncoder().encodeToString("https://example.test/café/日本語".getBytes(StandardCharsets.UTF_8))
+                    + "?=";
+            assertThat(stub.lastRequest().header("Title")).isEqualTo(expectedTitle);
+            assertThat(stub.lastRequest().header("Click")).isEqualTo(expectedClick);
             assertThat(stub.lastRequest().header("X-Evil")).isNull();
         }
     }
@@ -95,9 +100,11 @@ class NtfyClientTest {
     }
 
     @Test
-    void blankTopicOrBaseUrlSendsNothing() throws Exception {
+    void blankOrInvalidTopicOrBaseUrlSendsNothing() throws Exception {
         try (var stub = new StubHttpServer()) {
             activities(stub.baseUrl(), " ").notify("mike", "t", "m", null);
+            activities(stub.baseUrl(), "..").notify("mike", "t", "m", null);
+            activities(stub.baseUrl(), "a/b").notify("mike", "t", "m", null);
             activities(stub.baseUrl(), "wisp-mike").notify("nobody", "t", "m", null);
             activities("", "wisp-mike").notify("mike", "t", "m", null);
             activities(null, "wisp-mike").notify("mike", "t", "m", null);

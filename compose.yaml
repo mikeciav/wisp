@@ -37,7 +37,6 @@ services:
       - serve
     environment:
       NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
-      NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
     ports:
       - "8090:80"
     volumes:

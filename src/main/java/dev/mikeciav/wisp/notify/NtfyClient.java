@@ -4,7 +4,6 @@ import dev.mikeciav.wisp.agent.ClaudeCliRunner.Redactor;
 import dev.mikeciav.wisp.config.AccountRegistry;
 import dev.mikeciav.wisp.config.WispProperties;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -12,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -21,6 +21,7 @@ import org.springframework.stereotype.Component;
 public class NtfyClient {
 
     private static final Logger log = LoggerFactory.getLogger(NtfyClient.class);
+    private static final Pattern VALID_TOPIC = Pattern.compile("^[-_A-Za-z0-9]{1,64}$");
 
     private final WispProperties props;
     private final AccountRegistry accounts;
@@ -53,8 +54,13 @@ public class NtfyClient {
                 log.debug("Notification skipped: account {} has no ntfy topic", account);
                 return;
             }
+            String trimmedTopic = topic.trim();
+            if (!VALID_TOPIC.matcher(trimmedTopic).matches()) {
+                log.warn("Notification skipped: account {} has invalid ntfy topic", account);
+                return;
+            }
             Redactor redactor = new Redactor(new ArrayList<>(accounts.namedSecretValues().values()));
-            HttpRequest.Builder req = HttpRequest.newBuilder(topicUri(base, topic))
+            HttpRequest.Builder req = HttpRequest.newBuilder(topicUri(base, trimmedTopic))
                     .timeout(Duration.ofSeconds(10))
                     .header("Content-Type", "text/plain; charset=utf-8")
                     .POST(HttpRequest.BodyPublishers.ofString(redactor.apply(message), StandardCharsets.UTF_8));
@@ -62,7 +68,7 @@ public class NtfyClient {
             if (!titleHeader.isEmpty()) {
                 req.header("Title", titleHeader);
             }
-            String clickHeader = clickUrl == null ? "" : plainHeader(redactor.apply(clickUrl));
+            String clickHeader = clickUrl == null ? "" : headerValue(redactor.apply(clickUrl));
             if (!clickHeader.isEmpty()) {
                 req.header("Click", clickHeader);
             }
@@ -83,11 +89,11 @@ public class NtfyClient {
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
-        return URI.create(base + "/" + URLEncoder.encode(topic.trim(), StandardCharsets.UTF_8).replace("+", "%20"));
+        return URI.create(base + "/" + topic);
     }
 
     private static String plainHeader(String value) {
-        return value.replaceAll("\\p{Cntrl}", "").trim();
+        return value.replaceAll("\\p{Cc}", "").trim();
     }
 
     /** Header text without control characters; RFC 2047-encoded when it is not plain ASCII. */
