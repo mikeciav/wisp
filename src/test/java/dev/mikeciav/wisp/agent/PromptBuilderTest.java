@@ -173,6 +173,12 @@ class PromptBuilderTest {
         assertThat(resumed).contains("Where the last run left off");
         assertThat(resumed).contains("Added RetryPolicy; tests remain.");
         assertThat(resumed).contains("The branch already contains work in progress");
+
+        String continuedWithoutSummary = PromptBuilder.build(ctx(List.of(), List.of(), null),
+                new Workspace(WS.path(), WS.branch(), WS.baseBranch(), true));
+        assertThat(continuedWithoutSummary).doesNotContain("Where the last run left off");
+        assertThat(continuedWithoutSummary).contains("Existing work on this branch")
+                .contains("The branch already contains work in progress");
     }
 
     @Test

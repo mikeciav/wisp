@@ -1,6 +1,7 @@
 package dev.mikeciav.wisp.workflow;
 
 import dev.mikeciav.wisp.agent.AgentActivities;
+import dev.mikeciav.wisp.agent.AgentActivitiesImpl;
 import dev.mikeciav.wisp.agent.PromptBuilder;
 import dev.mikeciav.wisp.agent.UsageActivities;
 import dev.mikeciav.wisp.git.GitActivities;
@@ -49,6 +50,8 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     static final Duration RESUME_MARGIN = Duration.ofMinutes(2);
     /** A run that pauses more often than this in a row is handed back instead of pausing again. */
     static final int MAX_CONSECUTIVE_PAUSES = 5;
+    /** At most two agent attempts per run cycle so a retry after a crash/reboot starts from a fresh worktree. */
+    static final int MAX_AGENT_ATTEMPTS = 2;
     static final String TOO_MANY_PAUSES =
             "Paused " + (MAX_CONSECUTIVE_PAUSES + 1) + " times in a row at the usage limit.";
     /** The wait after the first pause whose run reported no reset time; it doubles with each pause after it. */
@@ -111,6 +114,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
 
             String pauseSummary = null;
             int pauses = 0;
+            int agentAttempts = 0;
             while (true) {
                 waitForUsage();
 
@@ -129,9 +133,20 @@ public class IssueWorkflowImpl implements IssueWorkflow {
 
                 phase(SearchAttrs.RUNNING);
                 step = "running the agent";
+                agentAttempts++;
                 AgentActivities agent = ActivityStubs.runAgent(input.runTimeout(), input.heartbeatTimeout());
-                AgentOutcome outcome = agent.runAgent(
-                        new AgentRequest(account, workspace.path(), prompt, input.usagePauseAt()));
+                AgentOutcome outcome;
+                try {
+                    outcome = agent.runAgent(
+                            new AgentRequest(account, workspace.path(), prompt, input.usagePauseAt()));
+                } catch (ActivityFailure e) {
+                    if (!cancelRequested() && agentAttempts < MAX_AGENT_ATTEMPTS && isRetryableAgentFailure(e)) {
+                        log.warn("Agent attempt {}/{} failed for {}; retrying with a fresh worktree: {}",
+                                agentAttempts, MAX_AGENT_ATTEMPTS, issue, causeMessage(e));
+                        continue;
+                    }
+                    throw e;
+                }
 
                 switch (outcome.status()) {
                     case DONE -> {
@@ -158,6 +173,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                         if (ended != null) {
                             return ended;
                         }
+                        agentAttempts = 0;
                     }
                 }
             }
@@ -502,6 +518,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         String message = leak.getOriginalMessage();
         int colon = message == null ? -1 : message.indexOf(':');
         return List.of(colon < 0 ? "a secret" : message.substring(colon + 1).strip());
+    }
+
+    private static boolean isRetryableAgentFailure(ActivityFailure e) {
+        return leakedNames(e) == null && !hasType(e, AgentActivitiesImpl.AGENT_TIMED_OUT);
     }
 
     private static boolean hasType(Throwable e, String type) {

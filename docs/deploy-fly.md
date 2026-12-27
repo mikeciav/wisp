@@ -80,11 +80,9 @@ Fly gives every app secret to the machine as an environment variable as well, ev
 
 Note that setting secrets may restart the machine, so don't be surprised if `wisp-ap` redeploys when you import them.
 
-## 3. Setting up auto-deploy from GitHub Actions
+## 3. Setting up manual deploys from GitHub Actions
 
-The workflow in `.github/workflows/deploy.yml` runs the tests on every push to `main` and then deploys `wisp-ap`. It needs a deploy token, and a deploy token is scoped to one app, which is safer than a full account token.
-
-Create the token:
+The workflow in `.github/workflows/deploy.yml` runs on manual dispatch (`workflow_dispatch`), runs the tests, and deploys `wisp-ap` when run on `main`. It does not deploy on push to `main`, so Fly will not start alongside the NUC auto-updater. It needs a deploy token, and a deploy token is scoped to one app, which is safer than a full account token.
 
 Create it with an expiry and pipe it straight into GitHub, so it never lands in your clipboard or shell history:
 
@@ -100,7 +98,7 @@ Fly's GitHub integration created `wisp-ap` and may be set to deploy on every pus
 
 ## 5. Deploying Wisp
 
-Either push to `main` and let the workflow do it, or run it by hand from the repo root:
+Trigger the workflow on `main` (`gh workflow run deploy --ref main`), or run it by hand from the repo root:
 
 ```bash
 fly deploy -a wisp-ap --ha=false   # builds the image remotely and starts Wisp

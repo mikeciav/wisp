@@ -2,6 +2,7 @@ package dev.mikeciav.wisp.git;
 
 import dev.mikeciav.wisp.config.AccountRegistry;
 import dev.mikeciav.wisp.config.WispProperties;
+import dev.mikeciav.wisp.github.GitHubActivitiesImpl;
 import dev.mikeciav.wisp.model.IssueRef;
 import dev.mikeciav.wisp.model.Workspace;
 import dev.mikeciav.wisp.safety.SecretLeak;
@@ -10,11 +11,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -63,16 +64,7 @@ public class GitActivitiesImpl implements GitActivities {
                 removeWorktree(bare, worktree);
             } else {
                 createDirectories(bare.getParent());
-                GitCli.run(bare.getParent(), auth, "clone", "--bare",
-                        remoteFormat.formatted(issue.owner(), issue.repo()), bare.toString());
-                GitCli.run(bare, Map.of(), "config", "remote.origin.fetch", "+refs/heads/*:" + REMOTE_HEADS + "*");
-                // The clone copied remote branches into refs/heads; only wisp branches may live there.
-                String heads = GitCli.run(bare, Map.of(), "for-each-ref", "--format=%(refname)", HEADS).out();
-                for (String ref : heads.split("\n")) {
-                    if (!ref.isBlank()) {
-                        GitCli.run(bare, Map.of(), "update-ref", "-d", ref.strip());
-                    }
-                }
+                cloneBareAtomically(bare, auth, remoteFormat.formatted(issue.owner(), issue.repo()));
                 deleteTree(worktree);
             }
             GitCli.run(bare, auth, "fetch", "--prune", "origin");
@@ -105,7 +97,7 @@ public class GitActivitiesImpl implements GitActivities {
                 return false;
             }
             GitCli.run(loc.worktree(), env, concat(safe, "-c", "user.name=Wisp", "-c", "user.email=wisp@localhost",
-                    "commit", "-m", message));
+                    "commit", "-m", GitHubActivitiesImpl.neutralizeText(message)));
             return true;
         });
     }
@@ -127,14 +119,11 @@ public class GitActivitiesImpl implements GitActivities {
             Path bare = barePath(loc.owner(), loc.repo());
             String base = REMOTE_HEADS + ws.baseBranch();
             String ref = HEADS + ws.branch();
-            // Scan exactly what will be pushed (the branch ref), from the bare repo, with attributes
-            // and diff drivers out of the picture so nothing is hidden as binary.
-            String diff = GitCli.run(bare, Map.of(), "diff", "--text", "--no-textconv", "--no-ext-diff",
-                    base + "..." + ref).out();
-            String messages = GitCli.run(bare, Map.of(), "log", base + ".." + ref, "--format=%B").out();
-            SecretScanner scanner = new SecretScanner(accounts.namedSecretValues());
-            List<String> leaked = new ArrayList<>(scanner.leakedNames(diff));
-            scanner.leakedNames(messages).stream().filter(n -> !leaked.contains(n)).forEach(leaked::add);
+            // Scan every commit patch and message being pushed, from the bare repo, with attributes and diff
+            // drivers disabled so nothing is hidden as binary or in intermediate commits.
+            String patches = GitCli.run(bare, Map.of(), "log", "-p", "--text", "--no-textconv", "--no-ext-diff",
+                    base + ".." + ref).out();
+            List<String> leaked = new SecretScanner(accounts.namedSecretValues()).leakedNames(patches);
             if (!leaked.isEmpty()) {
                 throw SecretLeak.of(leaked);
             }
@@ -172,15 +161,47 @@ public class GitActivitiesImpl implements GitActivities {
         GitCli.run(bare, Map.of(), "worktree", "prune");
     }
 
+    /**
+     * Clones into a sibling temp directory, configures the remote-tracking refspec and removes local heads, then
+     * moves the completed bare repo into place so an interrupted clone never leaves a broken repo behind.
+     */
+    private static void cloneBareAtomically(Path bare, Map<String, String> auth, String remoteUrl) {
+        Path tmp = bare.getParent().resolve(bare.getFileName() + ".tmp-" + UUID.randomUUID());
+        try {
+            GitCli.run(bare.getParent(), auth, "clone", "--bare", remoteUrl, tmp.toString());
+            GitCli.run(tmp, Map.of(), "config", "remote.origin.fetch", "+refs/heads/*:" + REMOTE_HEADS + "*");
+            // The clone copied remote branches into refs/heads; only wisp branches may live there.
+            String heads = GitCli.run(tmp, Map.of(), "for-each-ref", "--format=%(refname)", HEADS).out();
+            for (String ref : heads.split("\n")) {
+                if (!ref.isBlank()) {
+                    GitCli.run(tmp, Map.of(), "update-ref", "-d", ref.strip());
+                }
+            }
+            Files.move(tmp, bare);
+        } catch (IOException e) {
+            deleteTree(tmp);
+            throw new UncheckedIOException(e);
+        } catch (RuntimeException e) {
+            deleteTree(tmp);
+            throw e;
+        }
+    }
+
     /** Finds the worktree's admin dir from git's own records in the bare repo, not the worktree's .git file. */
     private static Path adminDir(Path bare, Path worktree) {
-        Path wanted = real(worktree.resolve(".git"));
+        // Resolve symlinks only on the worktree directory itself, never on agent-writable .git inside it.
+        Path wanted = real(worktree).resolve(".git");
         Path admins = bare.resolve("worktrees");
         try (Stream<Path> dirs = Files.isDirectory(admins) ? Files.list(admins) : Stream.empty()) {
             for (Path dir : dirs.toList()) {
                 Path gitdir = dir.resolve("gitdir");
-                if (Files.isRegularFile(gitdir) && real(Path.of(Files.readString(gitdir).strip())).equals(wanted)) {
-                    return dir;
+                if (Files.isRegularFile(gitdir)) {
+                    Path recorded = Path.of(Files.readString(gitdir).strip());
+                    Path parent = recorded.getParent();
+                    Path normalized = parent == null ? recorded : real(parent).resolve(recorded.getFileName());
+                    if (normalized.equals(wanted)) {
+                        return dir;
+                    }
                 }
             }
         } catch (IOException e) {

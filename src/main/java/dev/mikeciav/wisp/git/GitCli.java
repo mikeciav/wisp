@@ -19,7 +19,8 @@ public final class GitCli {
     public record GitResult(int exit, String out, String err) {}
 
     static final int STDERR_TAIL = 2_000;
-    private static final long TIMEOUT_MINUTES = 15;
+    /** Strictly shorter than ActivityStubs.gitOptions() startToCloseTimeout (10m) so repoLocks release before retry. */
+    public static final long TIMEOUT_MINUTES = 8;
     private static final int MIN_REDACT_LENGTH = 8;
 
     /** Blocking stream reads get their own virtual threads, off the common pool. */

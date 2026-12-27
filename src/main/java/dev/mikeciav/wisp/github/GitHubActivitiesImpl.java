@@ -56,7 +56,8 @@ public class GitHubActivitiesImpl implements GitHubActivities {
     static final String LABEL_WORKING = "claude:working";
     static final String LABEL_NEEDS_HUMAN = "claude:needs-human";
     static final String LABEL_PAUSED = "claude:paused";
-    private static final List<String> STATUS_LABELS = List.of(LABEL_AUTO, LABEL_WORKING, LABEL_NEEDS_HUMAN);
+    private static final List<String> STATUS_LABELS = List.of(
+            LABEL_AUTO, LABEL_WORKING, LABEL_NEEDS_HUMAN, LABEL_PAUSED);
     private static final Map<String, String> LABEL_COLORS = Map.of(
             LABEL_AUTO, "1d76db",
             LABEL_WORKING, "fbca04",
@@ -257,6 +258,9 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                 if (wanted != null) {
                     addLabel(token, issue, wanted);
                 }
+            } else if (status == WorkStatus.IN_PROGRESS) {
+                // Manual re-trigger of a board-only issue after auto-resume=false must also clear claude:paused.
+                gh.removeLabel(token, issue, LABEL_PAUSED);
             }
             if (signals.contains(TriggerSignal.PROJECT)) {
                 ProjectProperties project = accounts.get(account).project();
@@ -473,10 +477,15 @@ public class GitHubActivitiesImpl implements GitHubActivities {
         });
     }
 
+    /** Neutralizes {@code @mentions} and GitHub closing keywords so agent-written text pings or closes nothing. */
+    public static String neutralizeText(String text) {
+        return text == null ? "" : neutralizeClosingKeywords(neutralizeMentions(text));
+    }
+
     /** The agent's title on one line, with mentions and closing keywords neutralized. */
     static String prTitleText(String title) {
         String oneLine = title == null ? "" : title.replaceAll("\\s+", " ").strip();
-        return neutralizeClosingKeywords(neutralizeMentions(oneLine));
+        return neutralizeText(oneLine);
     }
 
     /** {@code text} cut to at most {@code budget} characters, ending with a notice when cut. */

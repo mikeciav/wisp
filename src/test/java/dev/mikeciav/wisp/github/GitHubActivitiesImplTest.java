@@ -289,6 +289,19 @@ class GitHubActivitiesImplTest {
     }
 
     @Test
+    void setStatusInProgressClearsStalePausedLabelForBothLabelAndProjectOnly() {
+        gh.issue(ISSUE, true, "claude:auto", "claude:paused");
+        activities.setStatus(ISSUE, ACCOUNT, LABEL, WorkStatus.IN_PROGRESS);
+        assertThat(gh.labelsOf(ISSUE)).containsExactly("claude:working");
+
+        gh.issue(ISSUE, true, "claude:paused");
+        gh.items.add(new GitHubGateway.ProjectItem(100, ISSUE, true, "Ready for Claude"));
+        activities.setStatus(ISSUE, ACCOUNT, PROJECT, WorkStatus.IN_PROGRESS);
+        assertThat(gh.labelsOf(ISSUE)).isEmpty();
+        assertThat(gh.statusChanges).containsExactly("100=In progress");
+    }
+
+    @Test
     void stillPausedRequiresLabelOpenAndCardInProgress() {
         gh.issue(ISSUE, true, "claude:paused");
         gh.items.add(new GitHubGateway.ProjectItem(100, ISSUE, true, "In progress"));

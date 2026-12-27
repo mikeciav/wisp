@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -17,7 +18,9 @@ class StartupGuardTest {
     Path dir;
 
     private Path file(String name) throws Exception {
-        return Files.writeString(dir.resolve(name), "secret-token-value\n");
+        Path p = Files.writeString(dir.resolve(name), "secret-token-value\n");
+        Files.setPosixFilePermissions(p, PosixFilePermissions.fromString("rw-------"));
+        return p;
     }
 
     private WispProperties props(Map<String, AccountProperties> accounts) {
@@ -65,6 +68,7 @@ class StartupGuardTest {
     void refusesTooShortTokenWithoutRevealingIt() throws Exception {
         Path ok = file("ok");
         Path shortFile = Files.writeString(dir.resolve("short"), "abc123\n");
+        Files.setPosixFilePermissions(shortFile, PosixFilePermissions.fromString("rw-------"));
         var p = props(Map.of("mike", account(ok, shortFile, "o/r")));
         assertThatThrownBy(() -> StartupGuard.check(Map.of(), p))
                 .isInstanceOf(IllegalStateException.class)
@@ -91,6 +95,27 @@ class StartupGuardTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("mike")
                 .hasMessageContaining("number");
+    }
+
+    @Test
+    void refusesGroupOrWorldReadableTokenUnderSetpriv() throws Exception {
+        Path ok = file("ok");
+        Path loose = Files.writeString(dir.resolve("loose"), "secret-token-value\n");
+        Files.setPosixFilePermissions(loose, PosixFilePermissions.fromString("rw-r-----"));
+        var p = props(Map.of("mike", account(ok, loose, "o/r")));
+        assertThatThrownBy(() -> StartupGuard.check(Map.of(), p))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("mike")
+                .hasMessageContaining("chmod 600");
+    }
+
+    @Test
+    void allowsGroupReadableTokenWhenSandboxIsNone() throws Exception {
+        Path loose = Files.writeString(dir.resolve("loose"), "secret-token-value\n");
+        Files.setPosixFilePermissions(loose, PosixFilePermissions.fromString("rw-r--r--"));
+        var p = new WispProperties(null, Map.of("mike", account(loose, loose, "o/r")),
+                new WispProperties.Agent(2, null, null, 0.9, true, "none", "claude"), null, null, null);
+        assertThatCode(() -> StartupGuard.check(Map.of(), p)).doesNotThrowAnyException();
     }
 
     @Test

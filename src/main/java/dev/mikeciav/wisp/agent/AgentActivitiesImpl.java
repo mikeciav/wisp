@@ -96,33 +96,48 @@ public class AgentActivitiesImpl implements AgentActivities {
     @Override
     public String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath) {
         ClaudeCliRunner.Redactor redactor = runner.redactorFor(account);
-        String text = null;
-        if (sessionId != null && UUID.matcher(sessionId).matches()) {
-            try {
-                ActivityExecutionContext ctx = Activity.getExecutionContext();
-                AtomicLong ticks = new AtomicLong();
-                ClaudeCliRunner.ExecResult r = runner.exec(account, Path.of(workspacePath),
-                        List.of(props.agent().claudeBinary(), "--resume", sessionId, "-p", "--max-turns", "1",
-                                "--output-format", "json"),
-                        summarizePrompt(), SUMMARY_TIMEOUT, false, () -> ctx.heartbeat(ticks.incrementAndGet()));
-                if (r.exit() == 0 && !r.timedOut()) {
-                    text = resultText(r.stdout());
-                }
-            } catch (ActivityCompletionException e) {
-                throw e;
-            } catch (IllegalStateException e) {
-                if (e.getCause() instanceof InterruptedException) {
-                    // The interrupt flag is already restored; don't turn it into a fallback.
+        try {
+            String text = null;
+            if (sessionId != null && UUID.matcher(sessionId).matches()) {
+                try {
+                    ActivityExecutionContext ctx = Activity.getExecutionContext();
+                    AtomicLong ticks = new AtomicLong();
+                    ClaudeCliRunner.ExecResult r = runner.exec(account, Path.of(workspacePath),
+                            List.of(props.agent().claudeBinary(), "--resume", sessionId, "-p", "--max-turns", "1",
+                                    "--output-format", "json"),
+                            summarizePrompt(), SUMMARY_TIMEOUT, false, () -> ctx.heartbeat(ticks.incrementAndGet()));
+                    if (r.exit() == 0 && !r.timedOut()) {
+                        text = resultText(r.stdout());
+                    }
+                } catch (ActivityCompletionException e) {
                     throw e;
+                } catch (IllegalStateException e) {
+                    if (e.getCause() instanceof InterruptedException) {
+                        // The interrupt flag is already restored; don't turn it into a fallback.
+                        throw e;
+                    }
+                } catch (RuntimeException | IOException e) {
+                    // Falls through to the stream-log fallback.
                 }
-            } catch (RuntimeException | IOException e) {
-                // Falls through to the stream-log fallback.
             }
+            if (text == null) {
+                text = fallbackSummary(workspacePath, streamLogPath);
+            }
+            return cap(redactor.apply(text));
+        } finally {
+            deleteRunDirForStreamLog(streamLogPath);
         }
-        if (text == null) {
-            text = fallbackSummary(workspacePath, streamLogPath);
+    }
+
+    private void deleteRunDirForStreamLog(String streamLogPath) {
+        if (streamLogPath == null || streamLogPath.isBlank()) {
+            return;
         }
-        return cap(redactor.apply(text));
+        Path runsDir = props.paths().work().toAbsolutePath().normalize().resolveSibling("runs");
+        Path runDir = Path.of(streamLogPath).toAbsolutePath().normalize().getParent();
+        if (runDir != null && runsDir.equals(runDir.getParent())) {
+            ClaudeCliRunner.deleteTree(runDir);
+        }
     }
 
     private static String cap(String text) {
@@ -146,7 +161,7 @@ public class AgentActivitiesImpl implements AgentActivities {
                     || !"success".equals(node.path("subtype").asText("success"))) {
                 return null;
             }
-            String result = node == null ? null : text(node, "result");
+            String result = text(node, "result");
             return result == null || result.isBlank() ? null : result.strip();
         } catch (IOException e) {
             return null;
@@ -238,10 +253,13 @@ public class AgentActivitiesImpl implements AgentActivities {
         } catch (UncheckedIOException e) {
             throw failed("Agent run failed: " + e.getMessage());
         }
+        boolean keepStreamLog = false;
         try {
-            return outcome(req, r);
+            AgentOutcome out = outcome(req, r);
+            keepStreamLog = out.status() == AgentStatus.PAUSED;
+            return out;
         } finally {
-            ClaudeCliRunner.deleteTree(r.resultFile().getParent());
+            ClaudeCliRunner.deleteTree(keepStreamLog ? r.resultFile().getParent() : r.streamLog().getParent());
         }
     }
 
@@ -260,7 +278,7 @@ public class AgentActivitiesImpl implements AgentActivities {
             }
             // A pause before the init event leaves sessionId null; resuming then starts a fresh session.
             return new AgentOutcome(AgentStatus.PAUSED, null, null, null, null, r.sessionId(),
-                    r.lastUsage().resumeAt(req.usagePauseAt()), log);
+                    r.lastUsage().knownResetsAt(req.usagePauseAt()), log);
         }
         if (r.timedOut()) {
             // Not retryable: a rerun would just burn another run-timeout.
@@ -275,7 +293,8 @@ public class AgentActivitiesImpl implements AgentActivities {
 
     private AgentOutcome parse(ClaudeCliRunner.RunResult r, String log) {
         String json = readResult(r, runner.runsAsAgent() ? ROOT : null);
-        List<String> leaked = new SecretScanner(accounts.namedSecretValues()).leakedNames(json);
+        SecretScanner scanner = new SecretScanner(accounts.namedSecretValues());
+        List<String> leaked = scanner.leakedNames(json);
         if (!leaked.isEmpty()) {
             throw SecretLeak.of(leaked);
         }
@@ -288,19 +307,36 @@ public class AgentActivitiesImpl implements AgentActivities {
         if (node == null || !node.isObject()) {
             throw failed("Result file is not a JSON object\n" + r.outputTail());
         }
+        String summary = text(node, "summary");
+        String prTitle = text(node, "prTitle");
+        String commitMessage = text(node, "commitMessage");
+        String handback = text(node, "handback");
+        scanDecodedFields(scanner, summary, prTitle, commitMessage, handback);
         return switch (node.path("status").asText("")) {
             case "done" -> {
                 require(node, r, "summary", "prTitle", "commitMessage");
-                yield new AgentOutcome(AgentStatus.DONE, text(node, "summary"), text(node, "prTitle"),
-                        text(node, "commitMessage"), null, r.sessionId(), null, log);
+                yield new AgentOutcome(AgentStatus.DONE, summary, prTitle, commitMessage, null, r.sessionId(), null,
+                        log);
             }
             case "blocked" -> {
                 require(node, r, "handback");
-                yield new AgentOutcome(AgentStatus.BLOCKED, null, null, null, text(node, "handback"),
+                yield new AgentOutcome(AgentStatus.BLOCKED, null, null, commitMessage, handback,
                         r.sessionId(), null, log);
             }
             default -> throw failed("Result file has no valid status (want \"done\" or \"blocked\")\n" + r.outputTail());
         };
+    }
+
+    private static void scanDecodedFields(SecretScanner scanner, String... fields) {
+        Set<String> leaked = new LinkedHashSet<>();
+        for (String field : fields) {
+            if (field != null) {
+                leaked.addAll(scanner.leakedNames(field));
+            }
+        }
+        if (!leaked.isEmpty()) {
+            throw SecretLeak.of(List.copyOf(leaked));
+        }
     }
 
     private static void require(JsonNode node, ClaudeCliRunner.RunResult r, String... fields) {

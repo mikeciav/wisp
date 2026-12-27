@@ -30,6 +30,7 @@ class UsageSnapshotTest {
         Instant observed = Instant.parse("2026-12-09T10:00:00Z");
         var s = new UsageSnapshot(0.1, null, 0.1, null, true, observed);
         assertThat(s.over(0.9)).isTrue();
+        assertThat(s.knownResetsAt(0.9)).isNull();
         assertThat(s.resumeAt(0.9)).isEqualTo(observed.plus(Duration.ofMinutes(30)));
     }
 

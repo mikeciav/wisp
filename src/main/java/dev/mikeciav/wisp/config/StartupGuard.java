@@ -4,9 +4,12 @@ import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
@@ -16,6 +19,10 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class StartupGuard {
+
+    private static final Set<PosixFilePermission> GROUP_OR_OTHER = EnumSet.of(
+            PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE, PosixFilePermission.GROUP_EXECUTE,
+            PosixFilePermission.OTHERS_READ, PosixFilePermission.OTHERS_WRITE, PosixFilePermission.OTHERS_EXECUTE);
 
     private final WispProperties props;
     private final Map<String, String> env;
@@ -35,10 +42,11 @@ public class StartupGuard {
             throw new IllegalStateException(
                     "ANTHROPIC_API_KEY is set; Wisp must run on subscription tokens, so unset it");
         }
+        boolean strictPerms = props.agent() == null || "setpriv".equals(props.agent().sandbox());
         Map<String, String> repoOwner = new HashMap<>();
         props.accounts().forEach((name, account) -> {
-            requireToken(name, "github-token-file", account.githubTokenFile());
-            requireToken(name, "claude-token-file", account.claudeTokenFile());
+            requireToken(name, "github-token-file", account.githubTokenFile(), strictPerms);
+            requireToken(name, "claude-token-file", account.claudeTokenFile(), strictPerms);
             ProjectProperties project = account.project();
             if (project != null) {
                 if (project.owner() == null || project.owner().isBlank()) {
@@ -60,10 +68,24 @@ public class StartupGuard {
         });
     }
 
-    private static void requireToken(String account, String key, Path file) {
+    private static void requireToken(String account, String key, Path file, boolean strictPerms) {
         if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
             throw new IllegalStateException(
                     "Account '" + account + "': " + key + " is missing or unreadable: " + file);
+        }
+        if (strictPerms) {
+            try {
+                Set<PosixFilePermission> perms = Files.getPosixFilePermissions(file);
+                if (perms.stream().anyMatch(GROUP_OR_OTHER::contains)) {
+                    throw new IllegalStateException("Account '" + account + "': " + key
+                            + " must not be group- or world-accessible (chmod 600): " + file);
+                }
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem.
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "Account '" + account + "': cannot inspect permissions of " + key + ": " + file);
+            }
         }
         String content;
         try {

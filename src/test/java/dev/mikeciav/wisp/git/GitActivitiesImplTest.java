@@ -231,6 +231,49 @@ class GitActivitiesImplTest {
     }
 
     @Test
+    void commitAllNeutralizesMentionsAndClosingKeywords() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Files.writeString(Path.of(ws.path()).resolve("a.txt"), "a\n");
+
+        assertThat(git.commitAll(ws.path(), "Fix for @alice\n\nCloses #99")).isTrue();
+
+        String msg = GitCli.run(tmp.resolve("repos/acme/app.git"), Map.of(),
+                "log", "-1", "--format=%B", "refs/heads/wisp/issue-7").out();
+        assertThat(msg).doesNotContain("@alice").doesNotContain("Closes #99");
+        assertThat(msg).contains("@\u200Balice").contains("C\u200Bloses #99");
+    }
+
+    @Test
+    void commitAllIgnoresSymlinkedDotGitPointingToAnotherWorktree() throws IOException {
+        Workspace ws1 = git.prepareWorkspace(ISSUE, "mike");
+        Workspace ws2 = git.prepareWorkspace(new IssueRef("acme", "app", 8), "mike");
+        Path dotGit1 = Path.of(ws1.path()).resolve(".git");
+        Path dotGit2 = Path.of(ws2.path()).resolve(".git");
+        Files.delete(dotGit1);
+        Files.createSymbolicLink(dotGit1, dotGit2);
+        Files.writeString(Path.of(ws1.path()).resolve("from-1.txt"), "one\n");
+
+        assertThat(git.commitAll(ws1.path(), "commit on 7")).isTrue();
+
+        assertThat(git.hasCommitsAhead(ws1)).isTrue();
+        assertThat(git.hasCommitsAhead(ws2)).isFalse();
+    }
+
+    @Test
+    void pushBlocksSecretAddedAndDeletedInIntermediateCommit() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Path secretFile = Path.of(ws.path()).resolve("leak.txt");
+        Files.writeString(secretFile, "oops=" + TOKEN + "\n");
+        git.commitAll(ws.path(), "add secret");
+        Files.delete(secretFile);
+        git.commitAll(ws.path(), "remove secret");
+
+        assertThatThrownBy(() -> git.push(ws, "mike"))
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
+        assertThat(remoteRefs()).doesNotContain("wisp/issue-7");
+    }
+
+    @Test
     void pushBlocksCommitMessageContainingToken() throws IOException {
         Workspace ws = git.prepareWorkspace(ISSUE, "mike");
         Files.writeString(Path.of(ws.path()).resolve("new.txt"), "new\n");
