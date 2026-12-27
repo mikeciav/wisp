@@ -40,7 +40,7 @@ public final class PromptBuilder {
                 "title", untrusted(nullToEmpty(ctx.title()).strip()),
                 "body", isBlank(ctx.body()) ? "(The issue has no description.)" : untrusted(ctx.body().strip()),
                 "comments", comments(ctx),
-                "resumeSection", resumeSection(ctx),
+                "resumeSection", resumeSection(ctx, ws),
                 "blockerSection", blockerSection(ctx));
         // One pass, so placeholder-like text inside the issue or comments is never substituted.
         Matcher m = PLACEHOLDER.matcher(TEMPLATE);
@@ -101,14 +101,19 @@ public final class PromptBuilder {
         return (sameRepo ? "" : ref.repoFullName()) + "#" + ref.number();
     }
 
-    private static String resumeSection(IssueContext ctx) {
-        if (isBlank(ctx.pauseSummary())) {
-            return "";
+    private static String resumeSection(IssueContext ctx, Workspace ws) {
+        if (!isBlank(ctx.pauseSummary())) {
+            return "## Where the last run left off\n\n<previous-run-summary>\n" + untrusted(ctx.pauseSummary().strip())
+                    + "\n</previous-run-summary>\n\n"
+                    + "The branch already contains work in progress from that run. Review it and continue from there "
+                    + "rather than starting over.\n\n";
         }
-        return "## Where the last run left off\n\n<previous-run-summary>\n" + untrusted(ctx.pauseSummary().strip())
-                + "\n</previous-run-summary>\n\n"
-                + "The branch already contains work in progress from that run. Review it and continue from there "
-                + "rather than starting over.\n\n";
+        if (ws.continuedExistingBranch()) {
+            return "## Existing work on this branch\n\n"
+                    + "The branch already contains work in progress from an earlier run. Review it and continue "
+                    + "from there rather than starting over.\n\n";
+        }
+        return "";
     }
 
     /** GitHub text with every fence tag defused, so it cannot end its block early or open a fake one. */

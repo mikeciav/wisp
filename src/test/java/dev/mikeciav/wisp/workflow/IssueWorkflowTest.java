@@ -248,18 +248,30 @@ class IssueWorkflowTest {
     }
 
     @Test
-    void agentFailureTwiceGivesInfraHandback() {
+    void agentFailureTwiceGivesInfraHandbackAfterFreshWorktreeRetry() {
         when(agent.runAgent(any())).thenThrow(
                 ApplicationFailure.newFailure("No result file", AgentActivitiesImpl.AGENT_RUN_FAILED));
 
         assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
 
+        verify(git, times(2)).prepareWorkspace(ISSUE, ACCOUNT);
         verify(agent, times(2)).runAgent(any());
         String text = postedText(new Marker(MarkerType.INFRA_FAILURE, Map.of()));
         assertThat(text).startsWith("What broke: running the agent").contains("No result file");
         verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.NEEDS_HUMAN);
         verify(git).removeWorkspace(WS);
         verify(gitHub, never()).publishPullRequest(any(), any(), any(), any(), any(), anyBoolean());
+    }
+
+    @Test
+    void agentTimeoutDoesNotRetry() {
+        when(agent.runAgent(any())).thenThrow(
+                ApplicationFailure.newNonRetryableFailure("Agent run timed out", AgentActivitiesImpl.AGENT_TIMED_OUT));
+
+        assertThat(run(0)).isEqualTo(IssueResult.HANDED_BACK);
+
+        verify(git, times(1)).prepareWorkspace(ISSUE, ACCOUNT);
+        verify(agent, times(1)).runAgent(any());
     }
 
     @Test

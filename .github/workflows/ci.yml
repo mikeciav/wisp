@@ -3,7 +3,6 @@ name: ci
 on:
   pull_request:
   push:
-    branches-ignore: [main]
 
 permissions:
   contents: read

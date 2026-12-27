@@ -178,7 +178,11 @@ public class ClaudeCliRunner {
             throw new UncheckedIOException("Could not prepare the run directory " + runDir, e);
         } finally {
             if (!returned) {
-                deleteTree(resultDir);
+                try {
+                    deleteTree(runDir);
+                } catch (RuntimeException e) {
+                    log.warn("Could not delete run directory {}: {}", runDir, e.toString());
+                }
             }
         }
     }

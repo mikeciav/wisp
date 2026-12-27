@@ -95,7 +95,8 @@ public final class ActivityStubs {
 
     /**
      * {@code runTimeout} MUST equal {@code wisp.agent.run-timeout}: the activity enforces that property itself,
-     * and whoever builds the workflow input fills it from the same property.
+     * and whoever builds the workflow input fills it from the same property. Retries are handled in the workflow
+     * loop so a second attempt always starts from a freshly prepared worktree.
      */
     static ActivityOptions runAgentOptions(Duration runTimeout, Duration heartbeatTimeout) {
         return ActivityOptions.newBuilder()
@@ -105,7 +106,7 @@ public final class ActivityStubs {
                 // On cancel, wait until the activity has killed the process, so nothing removes the worktree
                 // while the agent still runs in it.
                 .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
-                .setRetryOptions(retry(2, AgentActivitiesImpl.AGENT_TIMED_OUT, SecretLeak.TYPE))
+                .setRetryOptions(retry(1))
                 .build();
     }
 
@@ -116,7 +117,7 @@ public final class ActivityStubs {
                 .setStartToCloseTimeout(runTimeout.plus(AGENT_MARGIN))
                 .setHeartbeatTimeout(heartbeatTimeout)
                 .setCancellationType(ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
-                .setRetryOptions(retry(1))
+                .setRetryOptions(retry(2, AgentActivitiesImpl.SETUP_FAILED))
                 .build();
     }
 

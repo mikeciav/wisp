@@ -25,4 +25,7 @@ public interface AgentActivities {
      * log (files touched, last assistant messages). Never throws; the text is redacted of known secrets.
      */
     String summarizeProgress(String account, String workspacePath, String sessionId, String streamLogPath);
+
+    /** Best-effort removal of a paused run's directory when no summary is requested (e.g. pause cap reached). */
+    void cleanupRunLog(String streamLogPath);
 }

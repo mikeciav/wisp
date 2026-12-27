@@ -86,10 +86,9 @@ class AgentActivitiesImplTest {
         // The SDK throttles heartbeats, so only the first is guaranteed to reach the server.
         assertThat(heartbeats.get()).isPositive();
         Path log = Path.of(out.streamLogPath());
-        assertThat(log).exists();
         assertThat(log.startsWith(support.worktree)).isFalse();
-        // The result file's directory is cleaned up; the stream log survives for a later summary.
-        assertThat(log.resolveSibling("result")).doesNotExist();
+        // Completed runs clean up the entire run directory (result and stream log).
+        assertThat(log.getParent()).doesNotExist();
     }
 
     @Test
@@ -100,6 +99,55 @@ class AgentActivitiesImplTest {
         assertThat(out.handback()).isEqualTo("Which config file should hold the retry flag?");
         assertThat(out.sessionId()).isEqualTo("sess-blocked");
         assertThat(out.summary()).isNull();
+    }
+
+    @Test
+    void blockedPreservesOptionalCommitMessage() throws IOException {
+        String fake = AgentTestSupport.script(tmp, "blocked-commit.sh", """
+                cat > "$WISP_RESULT" <<'JSON'
+                {"status":"blocked","handback":"Need API key","commitMessage":"wip: scaffold client"}
+                JSON
+                """);
+        AgentOutcome out = activities(fake).runAgent(request());
+
+        assertThat(out.status()).isEqualTo(AgentStatus.BLOCKED);
+        assertThat(out.handback()).isEqualTo("Need API key");
+        assertThat(out.commitMessage()).isEqualTo("wip: scaffold client");
+    }
+
+    @Test
+    void unicodeEscapedSecretInResultFileTriggersSecretLeak() throws IOException {
+        String escaped = "\\u0067" + AgentTestSupport.GITHUB_TOKEN.substring(1);
+        String fake = AgentTestSupport.script(tmp, "escaped-secret.sh",
+                "printf '{\"status\":\"done\",\"summary\":\"%s\",\"prTitle\":\"t\",\"commitMessage\":\"c\"}\\n' '"
+                        + escaped + "' > \"$WISP_RESULT\"\n");
+        AgentActivities agent = activities(fake);
+
+        assertThatThrownBy(() -> agent.runAgent(request())).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("SecretLeak");
+            assertThat(f.isNonRetryable()).isTrue();
+        });
+    }
+
+    @Test
+    void overLimitWithoutResetTimestampLeavesResumeAtNullForWorkflowBackoff() throws IOException {
+        String fake = AgentTestSupport.script(tmp, "over-no-reset.sh", """
+                echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}'
+                sleep 30
+                """);
+        AgentActivities agent = activities(fake);
+        AgentOutcome out = agent.runAgent(request());
+
+        assertThat(out.status()).isEqualTo(AgentStatus.PAUSED);
+        assertThat(out.resumeAt()).isNull();
+        // Paused run keeps its stream log for summarizeProgress, then summarizeProgress deletes the run dir.
+        Path log = Path.of(out.streamLogPath());
+        assertThat(log).exists();
+        assertThat(log.resolveSibling("result")).doesNotExist();
+
+        agent.summarizeProgress("mike", support.worktree.toString(), null, out.streamLogPath());
+        assertThat(log.getParent()).doesNotExist();
     }
 
     @Test
@@ -450,6 +498,29 @@ class AgentActivitiesImplTest {
 
         assertThat(out).contains("hello");
         assertThat(support.worktree.resolve("args.txt")).doesNotExist();
+    }
+
+    @Test
+    void runStartFailureDeletesRunDirectory() throws IOException {
+        AgentActivities agent = activities(tmp.resolve("missing-claude").toString());
+
+        assertThatThrownBy(() -> agent.runAgent(request())).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("AgentRunFailed");
+        });
+        Path runsDir = support.props.paths().work().resolveSibling("runs");
+        try (var dirs = Files.list(runsDir)) {
+            assertThat(dirs.toList()).isEmpty();
+        }
+    }
+
+    @Test
+    void summarizeIgnoresInvalidStreamLogPathDuringCleanup() throws IOException {
+        AgentActivities agent = activities("resume-fails.sh");
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), null, "\0invalid");
+
+        assertThat(out).isEqualTo(AgentActivitiesImpl.GENERIC_FALLBACK);
     }
 
     @Test
