@@ -287,11 +287,15 @@ class GitActivitiesImplTest {
 
         Path bare = tmp.resolve("repos/acme/app.git");
         GitCli.run(bare, Map.of(), "fetch", "--prune", "origin");
-        GitCli.exec(wt, Map.of(), "merge", "--no-commit", "refs/remotes/origin/main");
+        GitCli.GitResult merge = GitCli.exec(wt, Map.of(),
+                concat(IDENTITY, "merge", "--no-commit", "refs/remotes/origin/main"));
+        assertThat(merge.exit()).isNotZero();
         // Resolve the conflict by writing a secret directly in the merge commit.
         Files.writeString(wt.resolve("shared.txt"), "merged=" + TOKEN + "\n");
         GitCli.run(wt, Map.of(), "add", "shared.txt");
-        GitCli.run(wt, Map.of(), concat(IDENTITY, "commit", "--no-edit"));
+        GitCli.run(wt, Map.of(), concat(IDENTITY, "commit", "-m", "merge main"));
+        String parents = GitCli.run(wt, Map.of(), "rev-list", "--parents", "-n", "1", "HEAD").out().strip();
+        assertThat(parents.split(" ")).hasSize(3);
 
         assertThatThrownBy(() -> git.push(ws, "mike"))
                 .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
