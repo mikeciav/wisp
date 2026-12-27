@@ -274,6 +274,31 @@ class GitActivitiesImplTest {
     }
 
     @Test
+    void pushBlocksSecretIntroducedInMergeCommit() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Path wt = Path.of(ws.path());
+        Files.writeString(wt.resolve("shared.txt"), "branch-version\n");
+        git.commitAll(ws.path(), "branch edit");
+
+        // Advance origin/main with a conflicting edit to the same file, then merge into the issue branch.
+        Files.writeString(scratch.resolve("shared.txt"), "main-version\n");
+        commitScratch("main edit");
+        GitCli.run(scratch, Map.of(), "push", "origin", "main");
+
+        Path bare = tmp.resolve("repos/acme/app.git");
+        GitCli.run(bare, Map.of(), "fetch", "--prune", "origin");
+        GitCli.exec(wt, Map.of(), "merge", "--no-commit", "refs/remotes/origin/main");
+        // Resolve the conflict by writing a secret directly in the merge commit.
+        Files.writeString(wt.resolve("shared.txt"), "merged=" + TOKEN + "\n");
+        GitCli.run(wt, Map.of(), "add", "shared.txt");
+        GitCli.run(wt, Map.of(), concat(IDENTITY, "commit", "--no-edit"));
+
+        assertThatThrownBy(() -> git.push(ws, "mike"))
+                .isInstanceOfSatisfying(ApplicationFailure.class, f -> assertLeak(f));
+        assertThat(remoteRefs()).doesNotContain("wisp/issue-7");
+    }
+
+    @Test
     void pushBlocksCommitMessageContainingToken() throws IOException {
         Workspace ws = git.prepareWorkspace(ISSUE, "mike");
         Files.writeString(Path.of(ws.path()).resolve("new.txt"), "new\n");

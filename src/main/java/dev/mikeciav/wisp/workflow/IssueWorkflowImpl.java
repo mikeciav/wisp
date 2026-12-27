@@ -158,6 +158,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                     case PAUSED -> {
                         pauses++;
                         if (pauses > MAX_CONSECUTIVE_PAUSES) {
+                            cleanupRunLogQuietly(outcome.streamLogPath());
                             // Keep this run's work too; a failure here gets the usual hand-back for it.
                             step = "committing the paused work";
                             git.commitAll(workspace.path(), "WIP: paused at usage limit");
@@ -462,6 +463,20 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 throw e;
             }
             log.warn("Could not send the '{}' notification for {}", title, issue, e);
+        }
+    }
+
+    private void cleanupRunLogQuietly(String streamLogPath) {
+        if (streamLogPath == null || streamLogPath.isBlank()) {
+            return;
+        }
+        try {
+            ActivityStubs.summarize(input.heartbeatTimeout()).cleanupRunLog(streamLogPath);
+        } catch (ActivityFailure e) {
+            if (cancelRequested()) {
+                throw e;
+            }
+            log.warn("Could not clean up stream log for {}", issue, e);
         }
     }
 

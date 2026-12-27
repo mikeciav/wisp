@@ -501,6 +501,29 @@ class AgentActivitiesImplTest {
     }
 
     @Test
+    void runStartFailureDeletesRunDirectory() throws IOException {
+        AgentActivities agent = activities(tmp.resolve("missing-claude").toString());
+
+        assertThatThrownBy(() -> agent.runAgent(request())).satisfies(t -> {
+            ApplicationFailure f = applicationFailure(t);
+            assertThat(f.getType()).isEqualTo("AgentRunFailed");
+        });
+        Path runsDir = support.props.paths().work().resolveSibling("runs");
+        try (var dirs = Files.list(runsDir)) {
+            assertThat(dirs.toList()).isEmpty();
+        }
+    }
+
+    @Test
+    void summarizeIgnoresInvalidStreamLogPathDuringCleanup() throws IOException {
+        AgentActivities agent = activities("resume-fails.sh");
+
+        String out = agent.summarizeProgress("mike", support.worktree.toString(), null, "\0invalid");
+
+        assertThat(out).isEqualTo(AgentActivitiesImpl.GENERIC_FALLBACK);
+    }
+
+    @Test
     void summarizeFallbackIsCapped() throws IOException {
         AgentActivities agent = activities("resume-fails.sh");
         String[] lines = new String[200];

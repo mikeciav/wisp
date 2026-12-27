@@ -119,9 +119,9 @@ public class GitActivitiesImpl implements GitActivities {
             Path bare = barePath(loc.owner(), loc.repo());
             String base = REMOTE_HEADS + ws.baseBranch();
             String ref = HEADS + ws.branch();
-            // Scan every commit patch and message being pushed, from the bare repo, with attributes and diff
-            // drivers disabled so nothing is hidden as binary or in intermediate commits.
-            String patches = GitCli.run(bare, Map.of(), "log", "-p", "--text", "--no-textconv", "--no-ext-diff",
+            // Scan every commit patch (including merge commits via --cc) and message being pushed, from the bare
+            // repo, with attributes and diff drivers disabled so nothing is hidden as binary or in intermediate commits.
+            String patches = GitCli.run(bare, Map.of(), "log", "-p", "--cc", "--text", "--no-textconv", "--no-ext-diff",
                     base + ".." + ref).out();
             List<String> leaked = new SecretScanner(accounts.namedSecretValues()).leakedNames(patches);
             if (!leaked.isEmpty()) {

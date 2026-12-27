@@ -30,10 +30,14 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 @Component
 public class AgentActivitiesImpl implements AgentActivities {
+
+    private static final Logger log = LoggerFactory.getLogger(AgentActivitiesImpl.class);
 
     public static final String AGENT_RUN_FAILED = "AgentRunFailed";
     public static final String AGENT_TIMED_OUT = "AgentTimedOut";
@@ -129,14 +133,23 @@ public class AgentActivitiesImpl implements AgentActivities {
         }
     }
 
+    @Override
+    public void cleanupRunLog(String streamLogPath) {
+        deleteRunDirForStreamLog(streamLogPath);
+    }
+
     private void deleteRunDirForStreamLog(String streamLogPath) {
         if (streamLogPath == null || streamLogPath.isBlank()) {
             return;
         }
-        Path runsDir = props.paths().work().toAbsolutePath().normalize().resolveSibling("runs");
-        Path runDir = Path.of(streamLogPath).toAbsolutePath().normalize().getParent();
-        if (runDir != null && runsDir.equals(runDir.getParent())) {
-            ClaudeCliRunner.deleteTree(runDir);
+        try {
+            Path runsDir = props.paths().work().toAbsolutePath().normalize().resolveSibling("runs");
+            Path runDir = Path.of(streamLogPath).toAbsolutePath().normalize().getParent();
+            if (runDir != null && runsDir.equals(runDir.getParent())) {
+                ClaudeCliRunner.deleteTree(runDir);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not delete run directory for stream log {}: {}", streamLogPath, e.toString());
         }
     }
 
@@ -259,7 +272,12 @@ public class AgentActivitiesImpl implements AgentActivities {
             keepStreamLog = out.status() == AgentStatus.PAUSED;
             return out;
         } finally {
-            ClaudeCliRunner.deleteTree(keepStreamLog ? r.resultFile().getParent() : r.streamLog().getParent());
+            Path target = keepStreamLog ? r.resultFile().getParent() : r.streamLog().getParent();
+            try {
+                ClaudeCliRunner.deleteTree(target);
+            } catch (RuntimeException e) {
+                log.warn("Could not delete {}: {}", target, e.toString());
+            }
         }
     }
 
