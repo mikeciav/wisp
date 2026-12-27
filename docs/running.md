@@ -102,7 +102,30 @@ When a run hits the usage limit, Wisp pushes the work-in-progress branch, posts 
 
 To re-trigger, read the comment first, since it says what got in the way. Then put the issue back the way it started: move it to "Ready for Claude" on the board, or re-add `claude:auto` for a label-driven repo, and take off `claude:needs-human` and `claude:paused`. The next poll, within two minutes, starts a new run.
 
-## 7. Checks that only the NUC can do
+## 7. Automatic updates on the NUC
+
+`deploy/nuc-update.sh` checks `origin/main` for new commits, pre-pulls and pre-builds images while Wisp keeps running, pauses the `wisp-poll` schedule, waits until no active workflow or `agent` process is running, applies `docker compose up -d`, and unpauses `wisp-poll`. Workflows sleeping on a usage-limit pause (or waiting in review) do not block an update, and a schedule that was already paused in the Temporal UI is left paused.
+
+Install the user `systemd` units once on the NUC (adjust the path in `wisp-update.service` if the repo is not at `~/code/wisp`):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp ~/code/wisp/deploy/systemd/wisp-update.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now wisp-update.timer
+sudo loginctl enable-linger "$USER"
+```
+
+`enable-linger` keeps user timers running after you disconnect from SSH and across reboots. Check recent runs with:
+
+```bash
+systemctl --user status wisp-update.timer
+journalctl --user -u wisp-update.service -n 50 --no-pager
+```
+
+Because `wisp-update.service` executes `deploy/nuc-update.sh` directly from the checkout, future updates to the script take effect automatically. Note that auto-deploying `main` trusts whatever is merged there — keep `main` restricted to manual merges.
+
+## 8. Checks that only the NUC can do
 
 The Mac run covers everything except the machine itself. Once the NUC is set up, check these three:
 

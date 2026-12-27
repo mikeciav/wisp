@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for Wisp updates every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=15s
+Unit=wisp-update.service
+
+[Install]
+WantedBy=timers.target
