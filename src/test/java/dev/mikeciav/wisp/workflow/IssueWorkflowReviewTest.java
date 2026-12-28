@@ -35,10 +35,15 @@ import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
 import dev.mikeciav.wisp.model.Workspace;
 import dev.mikeciav.wisp.notify.NotifyActivities;
+import io.temporal.api.common.v1.WorkflowExecution;
+import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.IndexedValueType;
+import io.temporal.api.history.v1.HistoryEvent;
+import io.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest;
 import io.temporal.client.WorkflowFailedException;
 import io.temporal.client.WorkflowOptions;
 import io.temporal.client.WorkflowStub;
+import io.temporal.common.converter.DefaultDataConverter;
 import io.temporal.failure.ApplicationFailure;
 import io.temporal.failure.CanceledFailure;
 import io.temporal.testing.TestWorkflowEnvironment;
@@ -49,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -153,16 +159,32 @@ class IssueWorkflowReviewTest {
 
     @Test
     void transientFetchFailureLogsAndRetriesNextPoll() {
+        ApplicationFailure transientError = ApplicationFailure.newFailure("502 Bad Gateway", "GitHubException");
         when(gitHub.fetchPrState(ISSUE, ACCOUNT, 12))
-                .thenThrow(ApplicationFailure.newNonRetryableFailure("temporary glitch", GitHubActivitiesImpl.GITHUB_REJECTED))
+                .thenThrow(transientError, transientError, transientError, transientError, transientError)
                 .thenReturn(new PrState(PrLifecycle.MERGED, "sha-1", WS.branch()));
 
         IssueResult result = run(BOTH, null);
 
         assertThat(result).isEqualTo(IssueResult.PR_MERGED);
-        verify(gitHub, times(2)).fetchPrState(ISSUE, ACCOUNT, 12);
+        // 5 attempts on the first poll fail out of the activity stub; the next 2-minute poll succeeds.
+        verify(gitHub, times(6)).fetchPrState(ISSUE, ACCOUNT, 12);
         verify(gitHub, never()).postComment(any(), any(), any(), any());
         verify(gitHub, never()).setStatus(any(), any(), any(), eq(WorkStatus.NEEDS_HUMAN));
+    }
+
+    @Test
+    void permanentFetchFailureHandsBackInsteadOfSpinningForever() {
+        when(gitHub.fetchPrState(ISSUE, ACCOUNT, 12))
+                .thenThrow(ApplicationFailure.newNonRetryableFailure("404 Not Found",
+                        GitHubActivitiesImpl.GITHUB_REJECTED));
+
+        IssueResult result = run(BOTH, null);
+
+        assertThat(result).isEqualTo(IssueResult.HANDED_BACK);
+        verify(gitHub, times(1)).fetchPrState(ISSUE, ACCOUNT, 12);
+        verify(gitHub).setStatus(ISSUE, ACCOUNT, BOTH, WorkStatus.NEEDS_HUMAN);
+        verify(git, never()).deleteBranch(any(), any(), any());
     }
 
     @Test
@@ -188,7 +210,7 @@ class IssueWorkflowReviewTest {
 
     @Test
     void continuesAsNewAfterPollLimitPreservingReviewState() {
-        ReviewLoopState initial = new ReviewLoopState(12, WS.branch(), Set.of("comment:42"), "sha-handled");
+        ReviewLoopState initial = new ReviewLoopState(12, WS.branch(), Set.of("review:9", "comment:42"), "sha-handled");
         AtomicInteger calls = new AtomicInteger();
         when(gitHub.fetchPrState(ISSUE, ACCOUNT, 12)).thenAnswer(inv -> {
             int n = calls.incrementAndGet();
@@ -199,10 +221,37 @@ class IssueWorkflowReviewTest {
         });
 
         WorkflowStub stub = start(BOTH, initial);
+        WorkflowExecution firstRun = stub.getExecution();
         IssueResult result = stub.getResult(IssueResult.class);
 
         assertThat(result).isEqualTo(IssueResult.PR_MERGED);
         assertThat(calls.get()).isEqualTo(IssueWorkflowImpl.MAX_POLLS_BEFORE_CONTINUE + 1);
+        // Verify the initial run genuinely continued-as-new with the full ReviewLoopState intact.
+        List<HistoryEvent> history = env.getWorkflowService().blockingStub()
+                .getWorkflowExecutionHistory(GetWorkflowExecutionHistoryRequest.newBuilder()
+                        .setNamespace(env.getNamespace())
+                        .setExecution(firstRun)
+                        .build())
+                .getHistory()
+                .getEventsList();
+        HistoryEvent continuedEvent = history.stream()
+                .filter(e -> e.getEventType() == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+                .findFirst()
+                .orElseThrow();
+        var attrs = continuedEvent.getWorkflowExecutionContinuedAsNewEventAttributes();
+        IssueWorkflowInput carried = DefaultDataConverter.newDefaultInstance().fromPayload(
+                attrs.getInput().getPayloads(0), IssueWorkflowInput.class, IssueWorkflowInput.class);
+        assertThat(carried.review()).isEqualTo(initial);
+        assertThat(List.copyOf(carried.review().handledIds())).containsExactly("comment:42", "review:9");
+        assertThat(attrs.getNewExecutionRunId()).isNotBlank().isNotEqualTo(firstRun.getRunId());
+
+        var finalAttrs = env.getWorkflowClient().newUntypedWorkflowStub(firstRun.getWorkflowId())
+                .describe().getTypedSearchAttributes().getUntypedValues().entrySet().stream()
+                .collect(Collectors.toMap(e -> e.getKey().getName(), e -> e.getValue()));
+        assertThat(finalAttrs).containsEntry("WispRepo", "mikeciav/sandbox")
+                .containsEntry("WispIssue", 7L)
+                .containsEntry("WispPhase", "done");
+
         // Continued-as-new runs skip claim, workspace prep, and agent execution.
         verify(gitHub, never()).setStatus(any(), any(), any(), eq(WorkStatus.IN_PROGRESS));
         verify(agent, never()).runAgent(any());

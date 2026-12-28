@@ -333,10 +333,37 @@ class GitActivitiesImplTest {
     }
 
     @Test
-    void deleteBranchRefusesNonWispBranch() {
-        assertThatThrownBy(() -> git.deleteBranch(ISSUE, "main", "mike"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("non-Wisp");
+    void deleteBranchDeletesRemoteBranchEvenWhenLocalBareRepoIsAbsent() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Files.writeString(Path.of(ws.path()).resolve("a.txt"), "a\n");
+        git.commitAll(ws.path(), "add a");
+        git.push(ws, "mike");
+        assertThat(remoteRefs()).contains("refs/heads/wisp/issue-7");
+
+        // Simulate missing local bare repo (e.g. fresh container or cleaned cache).
+        Path bare = tmp.resolve("repos/acme/app.git");
+        try (var walk = Files.walk(bare)) {
+            for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.delete(p);
+            }
+        }
+        assertThat(bare).doesNotExist();
+
+        git.deleteBranch(ISSUE, ws.branch(), "mike");
+
+        assertThat(Path.of(ws.path())).doesNotExist();
+        assertThat(remoteRefs()).doesNotContain("refs/heads/wisp/issue-7");
+    }
+
+    @Test
+    void deleteBranchRefusesMismatchedOrUnsafeBranchNames() {
+        for (String bad : List.of("main", "wisp/issue-8", "wisp/issue-*", "wisp/issue-7/../main",
+                "wisp/issue-7:refs/heads/main")) {
+            assertThatThrownBy(() -> git.deleteBranch(ISSUE, bad, "mike"))
+                    .as(bad)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Refusing to delete");
+        }
     }
 
     @Test

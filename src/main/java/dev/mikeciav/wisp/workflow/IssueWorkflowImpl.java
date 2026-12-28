@@ -378,6 +378,9 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         phase(SearchAttrs.IN_REVIEW);
         int polls = 0;
         while (true) {
+            if (cancelRequested()) {
+                throw new CanceledFailure(CANCELLED);
+            }
             if (polls > 0 && shouldContinueAsNew(polls)) {
                 Workflow.continueAsNew(input.withReview(state));
                 return null;
@@ -391,7 +394,7 @@ public class IssueWorkflowImpl implements IssueWorkflow {
             try {
                 pr = gitHub.fetchPrState(issue, account, state.prNumber());
             } catch (ActivityFailure e) {
-                if (cancelRequested()) {
+                if (cancelRequested() || isPermanentPrFetchFailure(e)) {
                     throw e;
                 }
                 log.warn("Could not fetch state for {} PR #{}: {}", issue, state.prNumber(), causeMessage(e));
@@ -402,6 +405,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 return pr.lifecycle() == PrLifecycle.MERGED ? IssueResult.PR_MERGED : IssueResult.PR_CLOSED;
             }
         }
+    }
+
+    private static boolean isPermanentPrFetchFailure(ActivityFailure e) {
+        return hasType(e, GitHubActivitiesImpl.GITHUB_REJECTED) || hasType(e, ActivityStubs.MISCONFIGURED);
     }
 
     private void finishReview(ReviewLoopState state) {
