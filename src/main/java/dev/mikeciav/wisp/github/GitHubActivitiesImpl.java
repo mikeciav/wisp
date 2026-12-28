@@ -14,6 +14,8 @@ import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueComment;
 import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
+import dev.mikeciav.wisp.model.PrLifecycle;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.RepoConfig;
 import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
@@ -434,6 +436,18 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                 return new PublishedPr(gh.openPullRequest(token, repo, ws.branch(), ws.baseBranch(), finalTitle,
                         finalBody, false), false);
             }
+        });
+    }
+
+    @Override
+    public PrState fetchPrState(IssueRef issue, String account, int prNumber) {
+        return guard(() -> {
+            String token = accounts.githubToken(account);
+            GitHubGateway.PullRequestDetails pr = gh.getPullRequest(token, issue.repoFullName(), prNumber);
+            PrLifecycle lifecycle = pr.merged() ? PrLifecycle.MERGED
+                    : "closed".equalsIgnoreCase(pr.state()) ? PrLifecycle.CLOSED
+                    : PrLifecycle.OPEN;
+            return new PrState(lifecycle, pr.headSha(), pr.headRef());
         });
     }
 

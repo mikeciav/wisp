@@ -15,6 +15,7 @@ public final class SearchAttrs {
     public static final String PAUSING = "pausing";
     public static final String PAUSED = "paused";
     public static final String IN_REVIEW = "in-review";
+    public static final String DONE = "done";
     public static final String HANDED_BACK = "handed-back";
     public static final String UNCLAIMED = "unclaimed";
 

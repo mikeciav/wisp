@@ -46,8 +46,12 @@ class PayloadRoundTripTest {
         roundTrip(new UsageSnapshot(0.5, t, 0.9, t.plusSeconds(60), false, t));
         roundTrip(new Eligibility(Eligibility.Kind.BLOCKED, List.of(ref), 2));
         roundTrip(new IssueWorkflowInput(candidate, 1, true, 0.9, Duration.ofMinutes(90), Duration.ofMinutes(5)));
+        roundTrip(new IssueWorkflowInput(candidate, 1, true, 0.9, Duration.ofMinutes(90), Duration.ofMinutes(5),
+                new ReviewLoopState(12, "wisp/issue-7", Set.of("comment:1", "review:2"), "sha-1")));
+        roundTrip(new PrState(PrLifecycle.OPEN, "sha-1", "wisp/issue-7"));
         roundTrip(new Marker(MarkerType.PAUSED, Map.of("until", "x")));
-        roundTrip(IssueResult.PR_OPENED);
+        roundTrip(IssueResult.PR_MERGED);
+        roundTrip(IssueResult.PR_CLOSED);
     }
 
     @Test

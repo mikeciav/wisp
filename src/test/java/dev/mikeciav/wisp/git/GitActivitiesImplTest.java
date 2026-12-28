@@ -314,6 +314,32 @@ class GitActivitiesImplTest {
     }
 
     @Test
+    void deleteBranchRemovesWorktreeLocalBranchAndRemoteBranch() throws IOException {
+        Workspace ws = git.prepareWorkspace(ISSUE, "mike");
+        Files.writeString(Path.of(ws.path()).resolve("a.txt"), "a\n");
+        git.commitAll(ws.path(), "add a");
+        git.push(ws, "mike");
+        assertThat(remoteRefs()).contains("refs/heads/wisp/issue-7");
+
+        git.deleteBranch(ISSUE, ws.branch(), "mike");
+
+        assertThat(Path.of(ws.path())).doesNotExist();
+        assertThat(remoteRefs()).doesNotContain("refs/heads/wisp/issue-7");
+        String localRefs = GitCli.run(tmp.resolve("repos/acme/app.git"), Map.of(),
+                "for-each-ref", "--format=%(refname)").out();
+        assertThat(localRefs).doesNotContain("wisp/issue-7");
+        // Idempotent when remote branch was already deleted (e.g. GitHub auto-delete on merge).
+        git.deleteBranch(ISSUE, ws.branch(), "mike");
+    }
+
+    @Test
+    void deleteBranchRefusesNonWispBranch() {
+        assertThatThrownBy(() -> git.deleteBranch(ISSUE, "main", "mike"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-Wisp");
+    }
+
+    @Test
     void removeWorkspaceDeletesWorktree() {
         Workspace ws = git.prepareWorkspace(ISSUE, "mike");
 

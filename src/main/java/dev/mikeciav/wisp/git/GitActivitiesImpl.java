@@ -153,6 +153,39 @@ public class GitActivitiesImpl implements GitActivities {
         });
     }
 
+    @Override
+    public void deleteBranch(IssueRef issue, String branch, String account) {
+        if (branch == null || !branch.startsWith("wisp/issue-")) {
+            throw new IllegalArgumentException("Refusing to delete non-Wisp branch: " + branch);
+        }
+        withLock(issue.owner(), issue.repo(), () -> {
+            Path bare = barePath(issue.owner(), issue.repo());
+            Path worktree = worktreePath(issue.owner(), issue.repo(), issue.number());
+            if (Files.isDirectory(bare)) {
+                removeWorktree(bare, worktree);
+                GitCli.exec(bare, Map.of(), "update-ref", "-d", HEADS + branch);
+                GitCli.exec(bare, Map.of(), "update-ref", "-d", REMOTE_HEADS + branch);
+                String url = remoteFormat.formatted(issue.owner(), issue.repo());
+                Map<String, String> auth = GitCli.authEnv(accounts.githubToken(account));
+                String remoteRef = GitCli.run(bare, auth, "ls-remote", "--heads", url, HEADS + branch).out().strip();
+                if (!remoteRef.isEmpty()) {
+                    GitCli.GitResult del = GitCli.exec(bare, auth, deleteRemoteArgs(url, branch));
+                    if (del.exit() != 0 && !del.err().contains("remote ref does not exist")) {
+                        throw new GitException("git push failed (exit " + del.exit() + "): " + del.err().strip());
+                    }
+                }
+            } else {
+                deleteTree(worktree);
+            }
+            return null;
+        });
+    }
+
+    /** Plain remote branch delete to a URL built here; never forced. */
+    static String[] deleteRemoteArgs(String url, String branch) {
+        return new String[] {"push", url, "--delete", HEADS + branch};
+    }
+
     private void removeWorktree(Path bare, Path worktree) {
         if (Files.exists(worktree)) {
             GitCli.exec(bare, Map.of(), "worktree", "remove", "--force", worktree.toString());

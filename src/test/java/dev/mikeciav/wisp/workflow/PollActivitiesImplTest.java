@@ -37,7 +37,7 @@ class PollActivitiesImplTest {
         @Override
         public IssueResult run(IssueWorkflowInput input) {
             Workflow.await(() -> false);
-            return IssueResult.PR_OPENED;
+            return IssueResult.PR_MERGED;
         }
     }
 

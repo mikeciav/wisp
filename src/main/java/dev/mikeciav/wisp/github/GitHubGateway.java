@@ -46,9 +46,15 @@ public interface GitHubGateway {
     /** An open pull request; {@code nodeId} is the GraphQL global ID. */
     record PullRequest(int number, String nodeId, boolean draft, String title) {}
 
+    /** Current state of a pull request returned by {@code GET /repos/{owner}/{repo}/pulls/{number}}. */
+    record PullRequestDetails(int number, String state, boolean merged, boolean draft, String headSha, String headRef) {}
+
     /** Opens a pull request (a draft when {@code draft}) and returns its number. */
     int openPullRequest(String token, String repoFullName, String head, String base, String title, String body,
                         boolean draft);
+
+    /** Fetches a pull request by number. */
+    PullRequestDetails getPullRequest(String token, String repoFullName, int number);
 
     /** The open pull request whose head is {@code branch} in the repo's own owner, or empty. */
     Optional<PullRequest> openPullRequestForBranch(String token, String repoFullName, String branch);

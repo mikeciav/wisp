@@ -43,6 +43,16 @@ class HttpGitHubGatewayPullRequestTest {
     }
 
     @Test
+    void getPullRequestMapsStateMergedDraftAndHead() {
+        stub.queue("GET", "/repos/o/r/pulls/42", 200,
+                "{\"number\":42,\"state\":\"closed\",\"merged\":true,\"draft\":false,"
+                        + "\"head\":{\"sha\":\"abc123\",\"ref\":\"wisp/issue-7\"}}");
+        GitHubGateway.PullRequestDetails pr = gh.getPullRequest(T, "o/r", 42);
+        assertThat(pr).isEqualTo(new GitHubGateway.PullRequestDetails(
+                42, "closed", true, false, "abc123", "wisp/issue-7"));
+    }
+
+    @Test
     void openPullRequestForBranchFindsOpenPr() {
         stub.queue("GET", "/repos/o/r/pulls", 200,
                 "[{\"number\":5,\"node_id\":\"PR_abc\",\"draft\":true,\"title\":\"[In Progress] x\"},"
