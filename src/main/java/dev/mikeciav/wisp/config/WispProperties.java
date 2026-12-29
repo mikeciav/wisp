@@ -89,11 +89,11 @@ public record WispProperties(
                 return true;
             }
             Set<String> labels = issueLabels == null ? Set.of() : issueLabels;
-            if (!requiredLabel.isEmpty() && labels.stream().noneMatch(l -> l.equalsIgnoreCase(requiredLabel))) {
+            if (!requiredLabel.isEmpty() && labels.stream().noneMatch(requiredLabel::equalsIgnoreCase)) {
                 return false;
             }
             for (String excluded : excludedLabels) {
-                if (labels.stream().anyMatch(l -> l.equalsIgnoreCase(excluded))) {
+                if (labels.stream().anyMatch(excluded::equalsIgnoreCase)) {
                     return false;
                 }
             }

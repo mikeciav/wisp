@@ -85,7 +85,7 @@ print("true" if state.get("paused") else "false")
 latest_release_tag() {
     python3 -c '
 import re, sys
-pat = re.compile(r"^refs/tags/(v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*))$")
+pat = re.compile(r"^refs/tags/(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$")
 best = None
 for line in sys.stdin:
     parts = line.strip().split()
@@ -210,7 +210,7 @@ main() {
             exit 0
         fi
         git fetch --quiet --force origin "refs/tags/$target_tag:refs/tags/$target_tag"
-        target_sha="$(git rev-parse "${target_tag}^{commit}")"
+        target_sha="$(git rev-parse "refs/tags/${target_tag}^{commit}")"
         target_label="${target_tag} (${target_sha:0:7})"
     fi
 
@@ -237,7 +237,7 @@ main() {
         if [[ "$MODE" == "branch" ]]; then
             git merge --ff-only --quiet "origin/$BRANCH"
         else
-            git checkout --quiet --detach "$target_tag"
+            git checkout --quiet --detach "refs/tags/$target_tag"
         fi
     fi
 

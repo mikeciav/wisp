@@ -155,7 +155,7 @@ To add a side-by-side QA stack on the same NUC as production:
    WISP_NTFY_BIND=127.0.0.1:8091
    ```
 3. Point `~/code/wisp-qa/config/application.yml` at the sandbox repo with `wisp.filter.excluded-labels: [test-only]`, then `docker compose up -d --build`.
-4. Copy `wisp-update.{service,timer}` to `wisp-qa-update.{service,timer}` with `ExecStart=%h/code/wisp-qa/deploy/nuc-update.sh`, `Environment=WISP_UPDATE_MODE=branch`, and `Environment=WISP_UPDATE_STATE_DIR=%h/.local/state/wisp-qa`, then enable `wisp-qa-update.timer`.
+4. Copy `wisp-update.{service,timer}` to `wisp-qa-update.{service,timer}`. In `wisp-qa-update.service`, set `ExecStart=%h/code/wisp-qa/deploy/nuc-update.sh`, `Environment=WISP_UPDATE_MODE=branch`, and `Environment=WISP_UPDATE_STATE_DIR=%h/.local/state/wisp-qa`. In `wisp-qa-update.timer`, update `Unit=wisp-qa-update.service`, then run `systemctl --user daemon-reload` and `systemctl --user enable --now wisp-qa-update.timer`.
 
 ## 9. Checks that only the NUC can do
 
