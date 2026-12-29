@@ -18,4 +18,7 @@ public interface GitActivities {
     void push(Workspace ws, String account);
 
     void removeWorkspace(Workspace ws);
+
+    /** Removes the local worktree, local branch, and remote {@code wisp/issue-*} branch. */
+    void deleteBranch(IssueRef issue, String branch, String account);
 }

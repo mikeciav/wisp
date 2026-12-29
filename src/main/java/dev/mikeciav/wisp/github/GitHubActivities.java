@@ -4,6 +4,7 @@ import dev.mikeciav.wisp.model.Candidate;
 import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.RepoConfig;
 import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
@@ -67,4 +68,7 @@ public interface GitHubActivities {
      */
     PublishedPr publishPullRequest(IssueRef issue, String account, Workspace ws, String title, String body,
                                    boolean inProgress);
+
+    /** Fetches the current lifecycle and head commit of an open/merged/closed pull request. */
+    PrState fetchPrState(IssueRef issue, String account, int prNumber);
 }

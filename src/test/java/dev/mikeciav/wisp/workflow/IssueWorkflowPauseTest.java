@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -30,6 +31,8 @@ import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
 import dev.mikeciav.wisp.model.IssueResult;
 import dev.mikeciav.wisp.model.IssueWorkflowInput;
+import dev.mikeciav.wisp.model.PrLifecycle;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.RepoConfig;
 import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
@@ -110,6 +113,8 @@ class IssueWorkflowPauseTest {
         when(gitHub.stillPaused(ISSUE, ACCOUNT, SIGNALS)).thenReturn(true);
         when(gitHub.publishPullRequest(eq(ISSUE), eq(ACCOUNT), any(), anyString(), any(), anyBoolean()))
                 .thenReturn(new PublishedPr(12, false));
+        when(gitHub.fetchPrState(eq(ISSUE), eq(ACCOUNT), anyInt()))
+                .thenReturn(new PrState(PrLifecycle.MERGED, "sha-1", WS.branch()));
     }
 
     @AfterEach
@@ -149,7 +154,7 @@ class IssueWorkflowPauseTest {
         });
         when(git.commitAll(WS.path(), "Add retry with backoff")).thenReturn(true);
 
-        assertThat(run(0, true)).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(run(0, true)).isEqualTo(IssueResult.PR_MERGED);
 
         assertThat(Instant.ofEpochMilli(secondRunAt.get()))
                 .isAfterOrEqualTo(start.plus(Duration.ofHours(4)).plus(Duration.ofMinutes(2)));
@@ -265,7 +270,7 @@ class IssueWorkflowPauseTest {
         });
         when(git.commitAll(WS.path(), "Add retry with backoff")).thenReturn(true);
 
-        assertThat(run(0, true)).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(run(0, true)).isEqualTo(IssueResult.PR_MERGED);
 
         assertThat(runsAt).hasSize(IssueWorkflowImpl.MAX_CONSECUTIVE_PAUSES + 1);
         List<Duration> waits = List.of(Duration.ofMinutes(30), Duration.ofHours(1), Duration.ofHours(2),

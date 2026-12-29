@@ -153,6 +153,67 @@ public class GitActivitiesImpl implements GitActivities {
         });
     }
 
+    @Override
+    public void deleteBranch(IssueRef issue, String branch, String account) {
+        if (!branchName(issue.number()).equals(branch)) {
+            throw new IllegalArgumentException(
+                    "Refusing to delete branch '" + branch + "' for issue #" + issue.number());
+        }
+        withLock(issue.owner(), issue.repo(), () -> {
+            Path bare = barePath(issue.owner(), issue.repo());
+            Path worktree = worktreePath(issue.owner(), issue.repo(), issue.number());
+            boolean hasBare = Files.isDirectory(bare);
+            if (hasBare) {
+                removeWorktree(bare, worktree);
+                GitCli.exec(bare, Map.of(), "update-ref", "-d", HEADS + branch);
+                GitCli.exec(bare, Map.of(), "update-ref", "-d", REMOTE_HEADS + branch);
+            } else {
+                deleteTree(worktree);
+            }
+            String url = remoteFormat.formatted(issue.owner(), issue.repo());
+            Map<String, String> auth = GitCli.authEnv(accounts.githubToken(account));
+            deleteRemoteBranch(hasBare ? bare : null, url, branch, auth);
+            return null;
+        });
+    }
+
+    private static void deleteRemoteBranch(Path existingBare, String url, String branch, Map<String, String> auth) {
+        String remoteRef = GitCli.run(existingBare, auth, "ls-remote", "--heads", url, HEADS + branch).out().strip();
+        if (remoteRef.isEmpty()) {
+            return;
+        }
+        if (existingBare != null) {
+            pushDelete(existingBare, url, branch, auth);
+            return;
+        }
+        // Without a local bare repo on disk, push --delete from a disposable empty bare repo matching the remote hash.
+        String objectFormat = remoteRef.split("\\s+", 2)[0].length() == 64 ? "sha256" : "sha1";
+        Path tmp = null;
+        try {
+            tmp = Files.createTempDirectory("wisp-delete-branch-");
+            GitCli.run(tmp, Map.of(), "init", "--bare", "--quiet", "--object-format=" + objectFormat);
+            pushDelete(tmp, url, branch, auth);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            if (tmp != null) {
+                deleteTree(tmp);
+            }
+        }
+    }
+
+    private static void pushDelete(Path repoDir, String url, String branch, Map<String, String> auth) {
+        GitCli.GitResult del = GitCli.exec(repoDir, auth, deleteRemoteArgs(url, branch));
+        if (del.exit() != 0 && !del.err().contains("remote ref does not exist")) {
+            throw new GitException("git push failed (exit " + del.exit() + "): " + del.err().strip());
+        }
+    }
+
+    /** Plain remote branch delete to a URL built here; never forced. */
+    static String[] deleteRemoteArgs(String url, String branch) {
+        return new String[] {"push", url, "--delete", HEADS + branch};
+    }
+
     private void removeWorktree(Path bare, Path worktree) {
         if (Files.exists(worktree)) {
             GitCli.exec(bare, Map.of(), "worktree", "remove", "--force", worktree.toString());

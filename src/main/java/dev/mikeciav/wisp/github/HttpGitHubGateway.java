@@ -188,6 +188,19 @@ public class HttpGitHubGateway implements GitHubGateway {
     }
 
     @Override
+    public PullRequestDetails getPullRequest(String token, String repoFullName, int number) {
+        JsonNode pr = json(send(token, "GET", "/repos/" + repoFullName + "/pulls/" + number, null, null));
+        JsonNode head = pr.path("head");
+        return new PullRequestDetails(
+                pr.path("number").asInt(number),
+                pr.path("state").asText(""),
+                pr.path("merged").asBoolean(false),
+                pr.path("draft").asBoolean(false),
+                head.path("sha").asText(""),
+                head.path("ref").asText(""));
+    }
+
+    @Override
     public Optional<PullRequest> openPullRequestForBranch(String token, String repoFullName, String branch) {
         String owner = ref(repoFullName, 0).owner();
         JsonNode list = json(send(token, "GET", "/repos/" + repoFullName + "/pulls?state=open&head="

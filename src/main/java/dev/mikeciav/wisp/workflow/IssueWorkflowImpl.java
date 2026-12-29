@@ -15,7 +15,10 @@ import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
 import dev.mikeciav.wisp.model.IssueResult;
 import dev.mikeciav.wisp.model.IssueWorkflowInput;
+import dev.mikeciav.wisp.model.PrLifecycle;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.RepoConfig;
+import dev.mikeciav.wisp.model.ReviewLoopState;
 import dev.mikeciav.wisp.model.WorkStatus;
 import dev.mikeciav.wisp.model.Workspace;
 import dev.mikeciav.wisp.notify.NotifyActivities;
@@ -32,6 +35,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 
 /**
@@ -57,6 +61,10 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     /** The wait after the first pause whose run reported no reset time; it doubles with each pause after it. */
     static final Duration FALLBACK_WAIT = Duration.ofMinutes(30);
     static final Duration MAX_FALLBACK_WAIT = Duration.ofHours(4);
+    /** How often the review loop checks an open PR for merge, close, or new feedback. */
+    static final Duration REVIEW_POLL_INTERVAL = Duration.ofMinutes(2);
+    /** Bounds history growth even before Temporal's own continue-as-new hint triggers. */
+    static final int MAX_POLLS_BEFORE_CONTINUE = 200;
 
     private final GitHubActivities gitHub = ActivityStubs.gitHub();
     private final GitActivities git = ActivityStubs.git();
@@ -73,6 +81,8 @@ public class IssueWorkflowImpl implements IssueWorkflow {
     private String pushedBranch;
     /** Whether this run has labelled the issue {@code claude:paused} and not yet removed the label. */
     private boolean pausedLabel;
+    /** True once the ready PR is open and the workflow is watching it in the review loop. */
+    private boolean inReview;
     /** The step in progress, named for a human reading an infra hand-back. */
     private String step = "claiming the issue";
 
@@ -85,8 +95,11 @@ public class IssueWorkflowImpl implements IssueWorkflow {
         Workflow.upsertTypedSearchAttributes(
                 SearchAttrs.REPO.valueSet(issue.repoFullName()),
                 SearchAttrs.ISSUE.valueSet((long) issue.number()),
-                SearchAttrs.PHASE.valueSet(SearchAttrs.CLAIMING));
+                SearchAttrs.PHASE.valueSet(input.review() != null ? SearchAttrs.IN_REVIEW : SearchAttrs.CLAIMING));
         try {
+            if (input.review() != null) {
+                return reviewLoop(input.review());
+            }
             gitHub.setStatus(issue, account, candidate.signals(), WorkStatus.IN_PROGRESS);
 
             step = "checking blockers";
@@ -179,6 +192,11 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 }
             }
         } catch (ActivityFailure | CanceledFailure e) {
+            if (inReview && (cancelRequested() || e instanceof CanceledFailure)) {
+                // Clean up any local workspace without posting a hand-back or touching the open PR.
+                Workflow.newDetachedCancellationScope(this::removeWorkspaceQuietly).run();
+                throw canceledFailure(e);
+            }
             if (cancelRequested()) {
                 // The hand-back runs detached, so it still happens; the workflow then ends as cancelled.
                 infraHandBack(pushedBranch == null ? CANCELLED
@@ -346,8 +364,70 @@ public class IssueWorkflowImpl implements IssueWorkflow {
                 orDefault(outcome.prTitle(), "Resolve #" + issue.number()), outcome.summary(), false);
         // The work is done once the PR is open, so nothing after this point hands the issue back, and the rest
         // runs detached so a cancellation can't strand the issue between "PR open" and "In review".
+        String branch = workspace.branch();
         Workflow.newDetachedCancellationScope(() -> afterPrOpened(pr)).run();
-        return IssueResult.PR_OPENED;
+        inReview = true;
+        if (cancelRequested()) {
+            throw new CanceledFailure(CANCELLED);
+        }
+        return reviewLoop(new ReviewLoopState(pr.number(), branch, Set.of(), null));
+    }
+
+    private IssueResult reviewLoop(ReviewLoopState state) {
+        inReview = true;
+        phase(SearchAttrs.IN_REVIEW);
+        int polls = 0;
+        while (true) {
+            if (cancelRequested()) {
+                throw new CanceledFailure(CANCELLED);
+            }
+            if (polls > 0 && shouldContinueAsNew(polls)) {
+                Workflow.continueAsNew(input.withReview(state));
+                return null;
+            }
+            step = "waiting for PR updates";
+            Workflow.sleep(REVIEW_POLL_INTERVAL);
+            polls++;
+
+            step = "checking pull request #" + state.prNumber();
+            PrState pr;
+            try {
+                pr = gitHub.fetchPrState(issue, account, state.prNumber());
+            } catch (ActivityFailure e) {
+                if (cancelRequested() || isPermanentPrFetchFailure(e)) {
+                    throw e;
+                }
+                log.warn("Could not fetch state for {} PR #{}: {}", issue, state.prNumber(), causeMessage(e));
+                continue;
+            }
+            if (pr.lifecycle() == PrLifecycle.MERGED || pr.lifecycle() == PrLifecycle.CLOSED) {
+                Workflow.newDetachedCancellationScope(() -> finishReview(state)).run();
+                return pr.lifecycle() == PrLifecycle.MERGED ? IssueResult.PR_MERGED : IssueResult.PR_CLOSED;
+            }
+        }
+    }
+
+    private static boolean isPermanentPrFetchFailure(ActivityFailure e) {
+        return hasType(e, GitHubActivitiesImpl.GITHUB_REJECTED) || hasType(e, ActivityStubs.MISCONFIGURED);
+    }
+
+    private void finishReview(ReviewLoopState state) {
+        phase(SearchAttrs.DONE);
+        try {
+            patientGitHub.setStatus(issue, account, input.candidate().signals(), WorkStatus.DONE);
+        } catch (ActivityFailure e) {
+            log.error("Could not move {} to Done after PR #{} closed: {}", issue, state.prNumber(), causeMessage(e));
+        }
+        try {
+            git.deleteBranch(issue, state.branch(), account);
+        } catch (ActivityFailure e) {
+            log.warn("Could not delete branch {} for {}: {}", state.branch(), issue, causeMessage(e));
+        }
+        workspace = null;
+    }
+
+    private static boolean shouldContinueAsNew(int polls) {
+        return polls >= MAX_POLLS_BEFORE_CONTINUE || Workflow.getInfo().isContinueAsNewSuggested();
     }
 
     private void afterPrOpened(PublishedPr pr) {

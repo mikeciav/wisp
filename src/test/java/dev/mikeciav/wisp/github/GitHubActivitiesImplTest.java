@@ -15,6 +15,8 @@ import dev.mikeciav.wisp.model.Eligibility;
 import dev.mikeciav.wisp.model.IssueComment;
 import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
+import dev.mikeciav.wisp.model.PrLifecycle;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
 import dev.mikeciav.wisp.model.Workspace;
@@ -313,6 +315,21 @@ class GitHubActivitiesImplTest {
 
         activities.setPaused(ISSUE, ACCOUNT, false);
         assertThat(activities.stillPaused(ISSUE, ACCOUNT, LABEL)).isFalse();
+    }
+
+    @Test
+    void fetchPrStateMapsOpenMergedAndClosed() {
+        gh.prDetails = new GitHubGateway.PullRequestDetails(12, "open", false, false, "sha-1", "wisp/issue-7");
+        assertThat(activities.fetchPrState(ISSUE, ACCOUNT, 12))
+                .isEqualTo(new PrState(PrLifecycle.OPEN, "sha-1", "wisp/issue-7"));
+
+        gh.prDetails = new GitHubGateway.PullRequestDetails(12, "closed", true, false, "sha-2", "wisp/issue-7");
+        assertThat(activities.fetchPrState(ISSUE, ACCOUNT, 12))
+                .isEqualTo(new PrState(PrLifecycle.MERGED, "sha-2", "wisp/issue-7"));
+
+        gh.prDetails = new GitHubGateway.PullRequestDetails(12, "closed", false, false, "sha-3", "wisp/issue-7");
+        assertThat(activities.fetchPrState(ISSUE, ACCOUNT, 12))
+                .isEqualTo(new PrState(PrLifecycle.CLOSED, "sha-3", "wisp/issue-7"));
     }
 
     // ---- loadIssueContext ----
@@ -667,6 +684,7 @@ class GitHubActivitiesImplTest {
         final List<String> updates = new ArrayList<>();
         final List<String> markedReady = new ArrayList<>();
         PullRequest openPr;
+        PullRequestDetails prDetails;
         GitHubException draftFailure;
         GitHubException labelFailure;
         int projectItemsCalls;
@@ -775,6 +793,13 @@ class GitHubActivitiesImplTest {
             }
             opened.add(new Opened(repoFullName, head, base, title, body, draft));
             return opened.size();
+        }
+
+        @Override
+        public PullRequestDetails getPullRequest(String token, String repoFullName, int number) {
+            return prDetails == null
+                    ? new PullRequestDetails(number, "open", false, false, "sha", "wisp/issue-7")
+                    : prDetails;
         }
 
         @Override

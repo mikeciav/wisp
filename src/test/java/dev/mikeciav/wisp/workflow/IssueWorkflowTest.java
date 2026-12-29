@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -33,6 +34,8 @@ import dev.mikeciav.wisp.model.IssueContext;
 import dev.mikeciav.wisp.model.IssueRef;
 import dev.mikeciav.wisp.model.IssueResult;
 import dev.mikeciav.wisp.model.IssueWorkflowInput;
+import dev.mikeciav.wisp.model.PrLifecycle;
+import dev.mikeciav.wisp.model.PrState;
 import dev.mikeciav.wisp.model.RepoConfig;
 import dev.mikeciav.wisp.model.TriggerSignal;
 import dev.mikeciav.wisp.model.WorkStatus;
@@ -109,6 +112,8 @@ class IssueWorkflowTest {
         when(git.prepareWorkspace(ISSUE, ACCOUNT)).thenReturn(WS);
         when(gitHub.publishPullRequest(eq(ISSUE), eq(ACCOUNT), eq(WS), anyString(), any(), anyBoolean()))
                 .thenReturn(new PublishedPr(12, false));
+        when(gitHub.fetchPrState(eq(ISSUE), eq(ACCOUNT), anyInt()))
+                .thenReturn(new PrState(PrLifecycle.MERGED, "sha-1", WS.branch()));
     }
 
     @AfterEach
@@ -124,7 +129,7 @@ class IssueWorkflowTest {
         WorkflowStub stub = start(0);
         IssueResult result = stub.getResult(IssueResult.class);
 
-        assertThat(result).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(result).isEqualTo(IssueResult.PR_MERGED);
         InOrder order = inOrder(gitHub, git, agent, notifier);
         order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_PROGRESS);
         order.verify(git).prepareWorkspace(ISSUE, ACCOUNT);
@@ -136,13 +141,16 @@ class IssueWorkflowTest {
         order.verify(notifier).notify(eq(ACCOUNT), eq("PR opened"), anyString(),
                 eq("https://github.com/mikeciav/sandbox/pull/12"));
         order.verify(git).removeWorkspace(WS);
+        order.verify(gitHub).fetchPrState(ISSUE, ACCOUNT, 12);
+        order.verify(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.DONE);
+        order.verify(git).deleteBranch(ISSUE, WS.branch(), ACCOUNT);
         verify(gitHub, never()).postComment(any(), any(), any(), any());
         verify(agent, never()).runSetup(any(), any(), any());
 
         Map<String, List<?>> attrs = stub.describe().getTypedSearchAttributes().getUntypedValues().entrySet()
                 .stream().collect(Collectors.toMap(e -> e.getKey().getName(),
                         e -> List.of(e.getValue())));
-        assertThat(attrs).containsEntry("WispPhase", List.of("in-review"))
+        assertThat(attrs).containsEntry("WispPhase", List.of("done"))
                 .containsEntry("WispRepo", List.of("mikeciav/sandbox"))
                 .containsEntry("WispIssue", List.of(7L));
     }
@@ -156,7 +164,7 @@ class IssueWorkflowTest {
         when(gitHub.publishPullRequest(eq(ISSUE), eq(ACCOUNT), eq(continued), anyString(), any(), anyBoolean()))
                 .thenReturn(new PublishedPr(9, false));
 
-        assertThat(run(1)).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(run(1)).isEqualTo(IssueResult.PR_MERGED);
 
         verify(gitHub).publishPullRequest(ISSUE, ACCOUNT, continued, "Add retries to sync", "What changed", false);
         verify(gitHub, never()).publishPullRequest(any(), any(), any(), any(), any(), eq(true));
@@ -345,7 +353,7 @@ class IssueWorkflowTest {
         doThrow(ApplicationFailure.newNonRetryableFailure("Project not found", GitHubActivitiesImpl.GITHUB_REJECTED))
                 .when(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
 
-        assertThat(run(0)).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(run(0)).isEqualTo(IssueResult.PR_MERGED);
 
         verify(gitHub, never()).postComment(any(), any(), any(), any());
         verify(gitHub, never()).setStatus(any(), any(), any(), eq(WorkStatus.NEEDS_HUMAN));
@@ -361,7 +369,7 @@ class IssueWorkflowTest {
         doThrow(outage, outage, outage, outage, outage, outage).doNothing()
                 .when(gitHub).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
 
-        assertThat(run(0)).isEqualTo(IssueResult.PR_OPENED);
+        assertThat(run(0)).isEqualTo(IssueResult.PR_MERGED);
 
         verify(gitHub, times(7)).setStatus(ISSUE, ACCOUNT, SIGNALS, WorkStatus.IN_REVIEW);
     }
