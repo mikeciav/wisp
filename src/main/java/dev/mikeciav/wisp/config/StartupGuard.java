@@ -10,6 +10,8 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
@@ -19,6 +21,8 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class StartupGuard {
+
+    private static final Logger log = LoggerFactory.getLogger(StartupGuard.class);
 
     private static final Set<PosixFilePermission> GROUP_OR_OTHER = EnumSet.of(
             PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE, PosixFilePermission.GROUP_EXECUTE,
@@ -35,6 +39,10 @@ public class StartupGuard {
     @PostConstruct
     void validate() {
         check(env, props);
+        if (props.filter().isActive()) {
+            log.info("issue label filter active required='{}' excluded={}",
+                    props.filter().requiredLabel(), props.filter().excludedLabels());
+        }
     }
 
     public static void check(Map<String, String> env, WispProperties props) {

@@ -20,7 +20,7 @@ services:
       - --search-attribute
       - WispPhase=Keyword
     ports:
-      - "127.0.0.1:8233:8233"
+      - "127.0.0.1:${WISP_TEMPORAL_UI_PORT:-8233}:8233"
     volumes:
       - ${WISP_ROOT:-/srv/wisp}/temporal:/data
     healthcheck:
@@ -38,7 +38,7 @@ services:
     environment:
       NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
     ports:
-      - "8090:80"
+      - "${WISP_NTFY_BIND:-8090}:80"
     volumes:
       - ${WISP_ROOT:-/srv/wisp}/ntfy:/var/cache/ntfy
     healthcheck:
@@ -64,4 +64,4 @@ services:
       - ${WISP_ROOT:-/srv/wisp}/runs:/srv/wisp/runs
       - ${WISP_ROOT:-/srv/wisp}/agent-homes:/srv/wisp/agent-homes
       - ${WISP_ROOT:-/srv/wisp}/credentials:/run/secrets:ro
-      - ./config/application.yml:/app/config/application.yml:ro
+      - ${WISP_CONFIG:-./config/application.yml}:/app/config/application.yml:ro

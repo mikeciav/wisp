@@ -13,5 +13,11 @@ wisp:
         number: 2                                         # the test board
   agent:
     max-concurrent: 1
+  filter:
+    # QA / prod: ignore issues reserved for local dev.
+    # Local pre-merge testing: uncomment required-label and remove excluded-labels (they cannot overlap).
+    # required-label: test-only
+    excluded-labels:
+      - test-only
   self-check:
     enabled: true

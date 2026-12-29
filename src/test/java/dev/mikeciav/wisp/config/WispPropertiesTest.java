@@ -1,12 +1,14 @@
 package dev.mikeciav.wisp.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.mikeciav.wisp.model.WorkStatus;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -65,6 +67,32 @@ class WispPropertiesTest {
         assertThat(w.ntfy().baseUrl()).isEqualTo("http://ntfy");
         assertThat(w.paths().agentHomes()).isEqualTo(Path.of("/srv/wisp/agent-homes"));
         assertThat(w.accounts()).isEmpty();
+        assertThat(w.filter().isActive()).isFalse();
+        assertThat(w.filter().requiredLabel()).isEmpty();
+        assertThat(w.filter().excludedLabels()).isEmpty();
+    }
+
+    @Test
+    void bindsLabelFilterAndChecksCaseInsensitiveMatches() {
+        var source = new MapConfigurationPropertySource(Map.of(
+                "wisp.filter.required-label", " test-only ",
+                "wisp.filter.excluded-labels[0]", " do-not-run ",
+                "wisp.filter.excluded-labels[1]", "   "));
+        WispProperties w = new Binder(source).bind("wisp", Bindable.of(WispProperties.class)).get();
+
+        assertThat(w.filter().isActive()).isTrue();
+        assertThat(w.filter().requiredLabel()).isEqualTo("test-only");
+        assertThat(w.filter().excludedLabels()).containsExactly("do-not-run");
+        assertThat(w.filter().matches(Set.of("Test-Only", "claude:auto"))).isTrue();
+        assertThat(w.filter().matches(Set.of("claude:auto"))).isFalse();
+        assertThat(w.filter().matches(Set.of("test-only", "DO-NOT-RUN"))).isFalse();
+    }
+
+    @Test
+    void rejectsRequiredLabelThatOverlapsExcludedLabels() {
+        assertThatThrownBy(() -> new WispProperties.Filter("test-only", List.of("other", "Test-Only")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("required-label");
     }
 
     @Test
@@ -90,5 +118,7 @@ class WispPropertiesTest {
         assertThat(mike.project().nameFor(WorkStatus.IN_REVIEW)).isEqualTo("In review");
         assertThat(w.accounts().get("stacey").repos()).containsExactly("some-org/team-app");
         assertThat(w.accounts().get("stacey").project()).isNull();
+        assertThat(w.filter().requiredLabel()).isEmpty();
+        assertThat(w.filter().excludedLabels()).containsExactly("test-only");
     }
 }

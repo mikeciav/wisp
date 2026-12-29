@@ -164,8 +164,18 @@ public class GitHubActivitiesImpl implements GitHubActivities {
                 });
             }
 
+            WispProperties.Filter filter = props.filter();
             List<Candidate> out = new ArrayList<>();
-            found.forEach((ref, signals) -> out.add(new Candidate(ref, account, signals)));
+            for (var entry : found.entrySet()) {
+                IssueRef ref = entry.getKey();
+                if (filter.isActive()) {
+                    Issue issue = gh.getIssue(token, ref);
+                    if (!issue.open() || !filter.matches(issue.labels())) {
+                        continue;
+                    }
+                }
+                out.add(new Candidate(ref, account, entry.getValue()));
+            }
             return out;
         });
     }

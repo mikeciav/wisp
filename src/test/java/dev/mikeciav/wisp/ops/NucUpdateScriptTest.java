@@ -207,6 +207,97 @@ class NucUpdateScriptTest {
                 .isGreaterThan(indexContaining(f.dockerCalls(), "--pause"));
     }
 
+    @Test
+    void rejectsUnsupportedUpdateMode() throws Exception {
+        Fixture f = new Fixture(tmp);
+        Result r = f.run(Map.of("WISP_UPDATE_MODE", "bogus"));
+        assertThat(r.exitCode()).isNotZero();
+        assertThat(r.output()).contains("unsupported WISP_UPDATE_MODE");
+        assertThat(f.dockerCalls()).isEmpty();
+    }
+
+    @Test
+    void releaseModeNoOpWhenNoStableReleaseTagsExist() throws Exception {
+        Fixture f = new Fixture(tmp);
+        f.pushTagOnOriginCommit("v0.1.0-rc.1", f.pushNewOriginCommit("rc"), false);
+        f.pushTagOnOriginCommit("latest", f.pushNewOriginCommit("latest"), false);
+
+        Result r = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(r.exitCode()).isZero();
+        assertThat(r.output()).contains("no stable release tags");
+        assertThat(f.dockerCalls()).isEmpty();
+    }
+
+    @Test
+    void releaseModeSelectsHighestSemverTagIgnoringPrereleasesAndUpgradesFromMain() throws Exception {
+        Fixture f = new Fixture(tmp);
+        String v020 = f.pushNewOriginCommit("v0.2.0");
+        f.pushTagOnOriginCommit("v0.2.0", v020, false);
+        String v0100 = f.pushNewOriginCommit("v0.10.0");
+        f.pushTagOnOriginCommit("v0.10.0", v0100, true);
+        String rc = f.pushNewOriginCommit("v0.10.1-rc.1");
+        f.pushTagOnOriginCommit("v0.10.1-rc.1", rc, false);
+        f.pushTagOnOriginCommit("v01.0.0", rc, false);
+        f.pushTagOnOriginCommit("vnext", rc, false);
+
+        Result r = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(r.exitCode()).isZero();
+        assertThat(r.output()).contains("v0.10.0");
+        assertThat(f.headSha()).isEqualTo(v0100);
+        assertThat(f.git("rev-parse", "--abbrev-ref", "HEAD").output().trim()).isEqualTo("HEAD");
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(v0100);
+        assertThat(f.dockerCalls()).contains("compose up -d");
+    }
+
+    @Test
+    void releaseModeUpgradesFromDetachedTagRetriesAfterFailureAndSkipsWhenUpToDate() throws Exception {
+        Fixture f = new Fixture(tmp);
+        String v1 = f.pushNewOriginCommit("rel1");
+        f.pushTagOnOriginCommit("v0.1.0", v1, true);
+        Result first = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(first.exitCode()).isZero();
+        assertThat(f.headSha()).isEqualTo(v1);
+
+        String v2 = f.pushNewOriginCommit("rel2");
+        f.pushTagOnOriginCommit("v0.2.0", v2, false);
+        Files.writeString(f.fakeState.resolve("fail-build"), "1");
+        Result failed = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(failed.exitCode()).isNotZero();
+        assertThat(f.headSha()).isEqualTo(v2);
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(v1);
+
+        Files.delete(f.fakeState.resolve("fail-build"));
+        Result retried = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(retried.exitCode()).isZero();
+        assertThat(retried.output()).contains("retrying previous incomplete deploy of v0.2.0");
+        assertThat(Files.readString(f.stateDir.resolve("deployed-sha")).trim()).isEqualTo(v2);
+
+        int callsBefore = f.dockerCalls().size();
+        Result steady = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(steady.exitCode()).isZero();
+        assertThat(f.dockerCalls()).hasSize(callsBefore);
+    }
+
+    @Test
+    void releaseModeSkipsFeatureBranchAndDirtyWorkingTree() throws Exception {
+        Fixture f = new Fixture(tmp);
+        String v1 = f.pushNewOriginCommit("rel1");
+        f.pushTagOnOriginCommit("v0.1.0", v1, false);
+
+        f.git("checkout", "-b", "feature/wip");
+        Result onBranch = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(onBranch.exitCode()).isZero();
+        assertThat(onBranch.output()).contains("skipping update");
+        assertThat(f.dockerCalls()).isEmpty();
+
+        f.git("checkout", "--detach", "main");
+        Files.writeString(f.repo.resolve("README.md"), "dirty\n");
+        Result dirty = f.run(Map.of("WISP_UPDATE_MODE", "release"));
+        assertThat(dirty.exitCode()).isZero();
+        assertThat(dirty.output()).contains("uncommitted changes");
+        assertThat(f.dockerCalls()).isEmpty();
+    }
+
     private static int indexContaining(List<String> lines, String needle) {
         for (int i = 0; i < lines.size(); i++) {
             if (lines.get(i).contains(needle)) {
@@ -350,6 +441,19 @@ class NucUpdateScriptTest {
             exec(work, List.of("git", "commit", "-m", content), Map.of());
             exec(work, List.of("git", "push", "origin", "main"), Map.of());
             return exec(work, List.of("git", "rev-parse", "HEAD"), Map.of()).output().trim();
+        }
+
+        void pushTagOnOriginCommit(String tag, String sha, boolean annotated) throws Exception {
+            Path work = origin.getParent().resolve("tag-" + System.nanoTime());
+            exec(origin.getParent(), List.of("git", "clone", origin.toString(), work.toString()), Map.of());
+            exec(work, List.of("git", "config", "user.name", "Test"), Map.of());
+            exec(work, List.of("git", "config", "user.email", "test@example.com"), Map.of());
+            if (annotated) {
+                exec(work, List.of("git", "tag", "-a", tag, "-m", "Release " + tag, sha), Map.of());
+            } else {
+                exec(work, List.of("git", "tag", tag, sha), Map.of());
+            }
+            exec(work, List.of("git", "push", "origin", "refs/tags/" + tag), Map.of());
         }
 
         String headSha() throws Exception {

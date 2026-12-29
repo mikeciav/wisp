@@ -104,7 +104,12 @@ To re-trigger, read the comment first, since it says what got in the way. Then p
 
 ## 7. Automatic updates on the NUC
 
-`deploy/nuc-update.sh` checks `origin/main` for new commits, pre-pulls and pre-builds images while Wisp keeps running, pauses the `wisp-poll` schedule, waits until no active workflow or `agent` process is running, applies `docker compose up -d`, and unpauses `wisp-poll`. Workflows sleeping on a usage-limit pause (or waiting in review) do not block an update, and a schedule that was already paused in the Temporal UI is left paused.
+`deploy/nuc-update.sh` checks for updates, pre-pulls and pre-builds images while Wisp keeps running, pauses the `wisp-poll` schedule, waits until no active workflow or `agent` process is running, applies `docker compose up -d`, and unpauses `wisp-poll`. Workflows sleeping on a usage-limit pause (or waiting in review) do not block an update, and a schedule that was already paused in the Temporal UI is left paused.
+
+It supports two modes via `WISP_UPDATE_MODE`:
+
+- `branch` (default): fast-forwards `origin/main` (or `WISP_UPDATE_BRANCH`). Best for a QA stack that tracks every merged PR.
+- `release`: fetches tags from `origin`, picks the highest stable semver tag matching `vX.Y.Z` (ignoring pre-releases such as `v0.2.0-rc.1`), and checks out that tag detached. Best for production, so cutting a GitHub Release promotes QA to production.
 
 Install the user `systemd` units once on the NUC (adjust the path in `wisp-update.service` if the repo is not at `~/code/wisp`):
 
@@ -116,6 +121,8 @@ systemctl --user enable --now wisp-update.timer
 sudo loginctl enable-linger "$USER"
 ```
 
+To run production in `release` mode, add `Environment=WISP_UPDATE_MODE=release` under `[Service]` in `~/.config/systemd/user/wisp-update.service`, then `systemctl --user daemon-reload`.
+
 `enable-linger` keeps user timers running after you disconnect from SSH and across reboots. Check recent runs with:
 
 ```bash
@@ -123,9 +130,34 @@ systemctl --user status wisp-update.timer
 journalctl --user -u wisp-update.service -n 50 --no-pager
 ```
 
-Because `wisp-update.service` executes `deploy/nuc-update.sh` directly from the checkout, future updates to the script take effect automatically. Note that auto-deploying `main` trusts whatever is merged there — keep `main` restricted to manual merges.
+Because `wisp-update.service` executes `deploy/nuc-update.sh` directly from the checkout, future updates to the script take effect automatically. Note that `branch` mode trusts whatever is merged to `main` — keep `main` restricted to manual merges.
 
-## 8. Checks that only the NUC can do
+## 8. Running local, QA, and production side by side
+
+Wisp supports optional instance-level label filtering (`wisp.filter`) and parameterized Compose ports so you can isolate three environments cleanly:
+
+| Environment | Where it runs | Code source | Repos | `wisp.filter` |
+|---|---|---|---|---|
+| **Local dev** | Mac (`compose.mac.yaml`) | Checked-out feature branch | Sandbox repo | `required-label: test-only` |
+| **QA** | NUC (`~/code/wisp-qa`) | `main` (`WISP_UPDATE_MODE=branch`) | Sandbox repo | `excluded-labels: [test-only]` |
+| **Production** | NUC (`~/code/wisp`) | Latest `vX.Y.Z` tag (`WISP_UPDATE_MODE=release`) | Real repos | `excluded-labels: [test-only]` |
+
+`wisp.filter` applies to both label-triggered (`claude:auto`) and Project-triggered issues, and matches labels case-insensitively.
+
+To add a side-by-side QA stack on the same NUC as production:
+
+1. Clone a second checkout (e.g. `~/code/wisp-qa`) and create its data folders under `/srv/wisp-qa/{repos,work,runs,agent-homes,temporal,ntfy,credentials}`.
+2. Create `~/code/wisp-qa/.env` (git-ignored) so it uses its own Compose project, data root, and host ports:
+   ```dotenv
+   COMPOSE_PROJECT_NAME=wisp-qa
+   WISP_ROOT=/srv/wisp-qa
+   WISP_TEMPORAL_UI_PORT=8234
+   WISP_NTFY_BIND=127.0.0.1:8091
+   ```
+3. Point `~/code/wisp-qa/config/application.yml` at the sandbox repo with `wisp.filter.excluded-labels: [test-only]`, then `docker compose up -d --build`.
+4. Copy `wisp-update.{service,timer}` to `wisp-qa-update.{service,timer}`. In `wisp-qa-update.service`, set `ExecStart=%h/code/wisp-qa/deploy/nuc-update.sh`, `Environment=WISP_UPDATE_MODE=branch`, and `Environment=WISP_UPDATE_STATE_DIR=%h/.local/state/wisp-qa`. In `wisp-qa-update.timer`, update `Unit=wisp-qa-update.service`, then run `systemctl --user daemon-reload` and `systemctl --user enable --now wisp-qa-update.timer`.
+
+## 9. Checks that only the NUC can do
 
 The Mac run covers everything except the machine itself. Once the NUC is set up, check these three:
 
