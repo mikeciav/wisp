@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Auto-updates a Compose-based Wisp checkout from origin/main without interrupting active agent runs.
+# Auto-updates a Compose-based Wisp checkout from origin/<branch> (branch mode) or the latest
+# stable vX.Y.Z release tag (release mode) without interrupting active agent runs.
 set -euo pipefail
 
 REPO_DIR="${WISP_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+MODE="${WISP_UPDATE_MODE:-branch}"
 BRANCH="${WISP_UPDATE_BRANCH:-main}"
 SCHEDULE_ID="${WISP_SCHEDULE_ID:-wisp-poll}"
 POLL_INTERVAL="${WISP_UPDATE_POLL_INTERVAL:-15}"
@@ -80,6 +82,26 @@ print("true" if state.get("paused") else "false")
 '
 }
 
+latest_release_tag() {
+    python3 -c '
+import re, sys
+pat = re.compile(r"^refs/tags/(v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*))$")
+best = None
+for line in sys.stdin:
+    parts = line.strip().split()
+    if len(parts) < 2:
+        continue
+    m = pat.match(parts[1])
+    if not m:
+        continue
+    key = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    if best is None or key > best[0]:
+        best = (key, m.group(1))
+if best is not None:
+    print(best[1])
+'
+}
+
 workflow_count() {
     local query="$1"
     local raw
@@ -140,6 +162,11 @@ is_idle() {
 }
 
 main() {
+    if [[ "$MODE" != "branch" && "$MODE" != "release" ]]; then
+        log "ERROR: unsupported WISP_UPDATE_MODE '$MODE' (expected 'branch' or 'release')"
+        exit 1
+    fi
+
     mkdir -p "$STATE_DIR"
     exec 9>"$LOCK_FILE"
     if ! flock -n 9; then
@@ -151,9 +178,16 @@ main() {
 
     local current_branch
     current_branch="$(git rev-parse --abbrev-ref HEAD)"
-    if [[ "$current_branch" != "$BRANCH" ]]; then
-        log "checkout is on '$current_branch' (expected '$BRANCH'); skipping update"
-        exit 0
+    if [[ "$MODE" == "branch" ]]; then
+        if [[ "$current_branch" != "$BRANCH" ]]; then
+            log "checkout is on '$current_branch' (expected '$BRANCH'); skipping update"
+            exit 0
+        fi
+    else
+        if [[ "$current_branch" != "$BRANCH" && "$current_branch" != "HEAD" ]]; then
+            log "checkout is on '$current_branch' (expected '$BRANCH' or detached HEAD); skipping update"
+            exit 0
+        fi
     fi
 
     if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -161,32 +195,50 @@ main() {
         exit 0
     fi
 
-    git fetch --quiet origin "$BRANCH"
-
-    local local_sha remote_sha deployed_sha=""
+    local local_sha target_sha target_tag="" target_label deployed_sha=""
     local_sha="$(git rev-parse HEAD)"
-    remote_sha="$(git rev-parse "origin/$BRANCH")"
+    if [[ "$MODE" == "branch" ]]; then
+        git fetch --quiet origin "$BRANCH"
+        target_sha="$(git rev-parse "origin/$BRANCH")"
+        target_label="${target_sha:0:7}"
+    else
+        local ls_out
+        ls_out="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
+        target_tag="$(printf '%s\n' "$ls_out" | latest_release_tag)"
+        if [[ -z "$target_tag" ]]; then
+            log "no stable release tags (vX.Y.Z) found on origin; skipping update"
+            exit 0
+        fi
+        git fetch --quiet --force origin "refs/tags/$target_tag:refs/tags/$target_tag"
+        target_sha="$(git rev-parse "${target_tag}^{commit}")"
+        target_label="${target_tag} (${target_sha:0:7})"
+    fi
+
     if [[ -f "$STATE_FILE" ]]; then
         deployed_sha="$(tr -d '[:space:]' < "$STATE_FILE")"
     fi
 
-    if [[ "$local_sha" == "$remote_sha" ]]; then
+    if [[ "$local_sha" == "$target_sha" ]]; then
         if [[ -z "$deployed_sha" ]]; then
             printf '%s\n' "$local_sha" > "$STATE_FILE"
             exit 0
         fi
-        if [[ "$deployed_sha" == "$remote_sha" ]]; then
+        if [[ "$deployed_sha" == "$target_sha" ]]; then
             exit 0
         fi
-        log "retrying previous incomplete deploy of ${remote_sha:0:7}"
+        log "retrying previous incomplete deploy of $target_label"
     else
-        # Record pre-merge SHA if unset so a failed build or drain still retries on the next run.
+        # Record pre-update SHA if unset so a failed build or drain still retries on the next run.
         if [[ -z "$deployed_sha" ]]; then
             printf '%s\n' "$local_sha" > "$STATE_FILE"
             deployed_sha="$local_sha"
         fi
-        log "update available: ${local_sha:0:7} -> ${remote_sha:0:7}"
-        git merge --ff-only --quiet "origin/$BRANCH"
+        log "update available: ${local_sha:0:7} -> $target_label"
+        if [[ "$MODE" == "branch" ]]; then
+            git merge --ff-only --quiet "origin/$BRANCH"
+        else
+            git checkout --quiet --detach "$target_tag"
+        fi
     fi
 
     log "pre-pulling and building images while Wisp stays live"
@@ -255,10 +307,10 @@ main() {
         fi
     fi
 
-    log "applying update ${remote_sha:0:7}"
+    log "applying update $target_label"
     docker compose up -d
-    printf '%s\n' "$remote_sha" > "$STATE_FILE"
-    log "deployed ${remote_sha:0:7}"
+    printf '%s\n' "$target_sha" > "$STATE_FILE"
+    log "deployed $target_label"
 }
 
 { main "$@"; exit; }

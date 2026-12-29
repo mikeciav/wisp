@@ -13,5 +13,11 @@ wisp:
         number: 2                                         # the test board
   agent:
     max-concurrent: 1
+  filter:
+    # Local pre-merge testing: uncomment required-label so QA ignores your test issues.
+    # QA / prod: use excluded-labels instead.
+    # required-label: test-only
+    excluded-labels:
+      - test-only
   self-check:
     enabled: true

@@ -39,3 +39,7 @@ wisp:
     repos: /srv/wisp/repos
     work: /srv/wisp/work
     agent-homes: /srv/wisp/agent-homes
+  filter:
+    # required-label: test-only              # set on local dev so it only claims tagged sandbox issues
+    excluded-labels:                         # QA and prod ignore issues reserved for local dev
+      - test-only

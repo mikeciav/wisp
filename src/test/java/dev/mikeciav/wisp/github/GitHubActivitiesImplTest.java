@@ -91,6 +91,57 @@ class GitHubActivitiesImplTest {
                 new Candidate(boardOnly, ACCOUNT, PROJECT));
         assertThat(gh.projectItemsCalls).isEqualTo(1);
         assertThat(gh.projectItemIdCalls).isZero();
+        assertThat(gh.getIssueCalls).isZero();
+    }
+
+    @Test
+    void findCandidatesWithRequiredLabelKeepsOnlyMatchingOpenIssues() {
+        GitHubActivitiesImpl filtered = activitiesWithFilter(new WispProperties.Filter("test-only", List.of()));
+        IssueRef matchingLabel = new IssueRef("acme", "app", 10);
+        IssueRef missingLabel = new IssueRef("acme", "app", 11);
+        IssueRef matchingBoard = new IssueRef("acme", "lib", 12);
+        IssueRef closedMatching = new IssueRef("acme", "lib", 13);
+
+        gh.labelled.put("acme/app", List.of(matchingLabel, missingLabel));
+        gh.items.add(new GitHubGateway.ProjectItem(100, matchingBoard, true, "Ready for Claude"));
+        gh.items.add(new GitHubGateway.ProjectItem(101, closedMatching, true, "Ready for Claude"));
+        gh.issue(matchingLabel, true, "claude:auto", "Test-Only");
+        gh.issue(missingLabel, true, "claude:auto");
+        gh.issue(matchingBoard, true, "test-only");
+        gh.issue(closedMatching, false, "test-only");
+
+        assertThat(filtered.findCandidates(ACCOUNT)).containsExactlyInAnyOrder(
+                new Candidate(matchingLabel, ACCOUNT, LABEL),
+                new Candidate(matchingBoard, ACCOUNT, PROJECT));
+    }
+
+    @Test
+    void findCandidatesWithExcludedLabelsSkipsTaggedIssuesAcrossTriggers() {
+        GitHubActivitiesImpl filtered = activitiesWithFilter(new WispProperties.Filter("", List.of("test-only")));
+        IssueRef normalLabel = new IssueRef("acme", "app", 20);
+        IssueRef taggedLabel = new IssueRef("acme", "app", 21);
+        IssueRef normalBoard = new IssueRef("acme", "lib", 22);
+        IssueRef taggedBoard = new IssueRef("acme", "lib", 23);
+
+        gh.labelled.put("acme/app", List.of(normalLabel, taggedLabel));
+        gh.items.add(new GitHubGateway.ProjectItem(200, normalBoard, true, "Ready for Claude"));
+        gh.items.add(new GitHubGateway.ProjectItem(201, taggedBoard, true, "Ready for Claude"));
+        gh.issue(normalLabel, true, "claude:auto");
+        gh.issue(taggedLabel, true, "claude:auto", "TEST-ONLY");
+        gh.issue(normalBoard, true);
+        gh.issue(taggedBoard, true, "test-only");
+
+        assertThat(filtered.findCandidates(ACCOUNT)).containsExactlyInAnyOrder(
+                new Candidate(normalLabel, ACCOUNT, LABEL),
+                new Candidate(normalBoard, ACCOUNT, PROJECT));
+    }
+
+    private GitHubActivitiesImpl activitiesWithFilter(WispProperties.Filter filter) {
+        AccountProperties account = new AccountProperties(tmp.resolve("gh"), tmp.resolve("claude"), "topic",
+                List.of("acme/app", "acme/lib"), new ProjectProperties("mike", 1, null, null));
+        WispProperties props = new WispProperties(null, Map.of(ACCOUNT, account), null,
+                new WispProperties.Retries(3), null, null, filter);
+        return new GitHubActivitiesImpl(gh, new AccountRegistry(props), props, clock);
     }
 
     @Test
@@ -689,6 +740,7 @@ class GitHubActivitiesImplTest {
         GitHubException labelFailure;
         int projectItemsCalls;
         int projectItemIdCalls;
+        int getIssueCalls;
         int writeAccessCalls;
         int labelCalls;
         int openPrLookups;
@@ -730,6 +782,7 @@ class GitHubActivitiesImplTest {
 
         @Override
         public Issue getIssue(String token, IssueRef issue) {
+            getIssueCalls++;
             return issueOrBlank(issue);
         }
 
